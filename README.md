@@ -149,7 +149,3 @@ python -u test_phase11_complete.py
 ```
 
 ---
-
-## License & Third-Party Notices
-
-This repository includes code under the MIT License (`LICENSE`) and Apache-2.0-licensed pure-Python adaptations detailed in `NOTICE` (including third-party UI template work from `adewaskar/jarvis` and adapted defensive/agent patterns from `OpenJarvis`). All third-party copyright and license notices are preserved verbatim in [LICENSE](LICENSE) and [NOTICE](NOTICE).
