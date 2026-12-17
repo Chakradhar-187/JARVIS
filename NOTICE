@@ -1,0 +1,135 @@
+JARVIS Desktop Security Notices and Third-Party Attributions
+===========================================================
+
+1. Core Project License
+-----------------------
+Chakradhar's JARVIS / JARVIS-DESKTOP is licensed under the MIT License
+(see `LICENSE`).
+
+2. OpenJarvis-Derived Pure-Python Security Components (Apache-2.0)
+------------------------------------------------------------------
+The modular security package under `backend/app/security/` adapts architecture
+and pure-Python defensive algorithms from OpenJarvis
+(https://github.com/open-jarvis/openjarvis), licensed under the Apache License,
+Version 2.0:
+
+  - `backend/app/security/types.py`:
+    Adapted from `openjarvis/security/types.py` (ThreatLevel, ScanFinding,
+    ScanResult, SecurityEventType, SecurityEvent).
+  - `backend/app/security/redaction.py`:
+    Adapted from `openjarvis/security/credential_stripper.py` and expanded to
+    redact JARVIS runtime API keys, OAuth credentials, and audit payloads.
+  - `backend/app/security/file_policy.py`:
+    Adapted from `openjarvis/security/file_policy.py` and hardened for Windows
+    NTFS alternate data streams, junctions/reparse points, and workspace containment.
+  - `backend/app/security/ssrf.py`:
+    Adapted from `openjarvis/security/ssrf.py` (cloud metadata, RFC1918,
+    disguised IPv4, IPv4-embedded IPv6, and fail-closed DNS validation).
+  - `backend/app/security/injection_scanner.py`:
+    Adapted from `openjarvis/security/injection_scanner.py` (prompt override,
+    shell/code injection, exfiltration, jailbreak, and delimiter detection).
+  - `backend/app/security/audit.py`:
+    Adapted from `openjarvis/security/audit.py` (SQLite Merkle hash chain with
+    prev_hash/row_hash verification and credential-free redaction).
+  - `backend/app/security/approval_store.py`:
+    Adapted from `openjarvis/tools/approval_store.py` (tiered ApprovalStore,
+    action-bound payload fingerprints, expiration TTL, permission memory).
+
+3. OpenJarvis-Derived Phase 6 Autonomous Engineering Components (Apache-2.0)
+----------------------------------------------------------------------------
+The autonomous software engineering package under `backend/app/phase6/` adapts
+architecture and pure-Python algorithms from OpenJarvis
+(https://github.com/open-jarvis/openjarvis), licensed under the Apache License,
+Version 2.0:
+
+  - `backend/app/phase6/loop_guard.py`:
+    Adapted from `openjarvis/agents/loop_guard.py` (hash-based duplicate detection,
+    sliding ping-pong detection, polling budget, and 4-stage context compression).
+  - `backend/app/phase6/coding_tools.py`:
+    Adapted from `openjarvis/tools/apply_patch.py`, `file_read.py`, `file_write.py`,
+    `db_query.py`, and `git_tool.py` with Phase 5 workspace & approval gates.
+  - `backend/app/phase6/agent_engine.py`:
+    Adapted from `openjarvis/agents/orchestrator.py` and `agents/native_react.py`
+    (multi-turn tool-calling orchestrator, structured ReAct fallback, token/turn bounds).
+
+4. OpenJarvis-Derived Phase 7 MCP Protocol & Dynamic Skills Components (Apache-2.0)
+---------------------------------------------------------------------------------
+The MCP protocol and dynamic skills package under `backend/app/phase7/` adapts
+architecture and pure-Python modules from OpenJarvis
+(https://github.com/open-jarvis/openjarvis), licensed under the Apache License,
+Version 2.0:
+
+  - `backend/app/phase7/mcp_protocol.py` & `backend/app/phase7/mcp_transport.py`:
+    Adapted from `openjarvis/mcp/protocol.py` and `mcp/transport.py` (JSON-RPC 2.0
+    protocol types, Windows-compatible stdio transport, Streamable HTTP + SSE transport).
+  - `backend/app/phase7/mcp_server.py`, `backend/app/phase7/mcp_client.py`, &
+    `backend/app/phase7/mcp_registry.py`:
+    Adapted from `openjarvis/mcp/server.py`, `mcp/client.py`, `mcp/loader.py`,
+    `tools/mcp_adapter.py`, and `agents/tool_resolver.py` (MCP handshake, tool discovery,
+    schema validation, relevance selection, and Phase 5 SecurityGateway enforcement).
+  - `backend/app/phase7/skills.py`:
+    Adapted from `openjarvis/skills/` (`types.py`, `parser.py`, `security.py`,
+    `tool_translator.py`, `importer.py`, `loader.py`, `manager.py`, `executor.py`)
+    with fail-closed malicious skill rejection, untrusted script disablement,
+    and explicit ApprovalStore gating.
+
+5. OpenJarvis-Derived Phase 8 Memory, Hybrid RAG & TraceStore Components (Apache-2.0)
+-------------------------------------------------------------------------------------
+The memory, knowledge RAG, trace store, and telemetry package under
+`backend/app/phase8/` adapts architecture and pure-Python modules from OpenJarvis
+(https://github.com/open-jarvis/openjarvis), licensed under the Apache License,
+Version 2.0:
+
+  - `backend/app/phase8/memory_rag.py`:
+    Adapted from `openjarvis/memory/` (`service.py`, `store.py`, `extractor.py`),
+    `connectors/hybrid_search.py`, and `tools/knowledge_search.py` (SQLite FTS5
+    BM25 ranking, asynchronous fact extraction, deduplication & conflict resolution,
+    plus hybrid Reciprocal Rank Fusion RAG).
+  - `backend/app/phase8/trace_store.py`:
+    Adapted from `openjarvis/traces/` (`store.py`, `analyzer.py`, `collector.py`)
+    and `telemetry/store.py` (SQLite FTS5 execution trace persistence, model/token/
+    latency telemetry, tool failure tracking, and credential redaction).
+
+6. OpenJarvis-Derived Phase 9 Persistent, Research & Proactive Components (Apache-2.0)
+--------------------------------------------------------------------------------------
+The persistent scheduling, deep research, proactive intelligence, and multi-agent
+coordination package under `backend/app/phase9/` adapts architecture and pure-Python
+patterns from OpenJarvis (https://github.com/open-jarvis/openjarvis), licensed under
+the Apache License, Version 2.0:
+
+  - `backend/app/phase9/scheduler.py`:
+    Adapted from `openjarvis/agents/scheduler.py` (persistent SQLite scheduler, cron &
+    natural-language scheduling, duplicate slot locking, missed-task recovery, and
+    step-level checkpointing/resumption).
+  - `backend/app/phase9/deep_research.py`:
+    Adapted from `openjarvis/agents/deep_research` (multi-step research planning,
+    source gathering, credibility scoring, contradiction comparison, citations & PDF).
+  - `backend/app/phase9/proactive.py` & `backend/app/phase9/coordinator.py`:
+    Adapted from `openjarvis/agents/{proactive.py, operative.py}` (opt-in briefings,
+    website change monitoring, quiet-hour non-interrupting voice queue & delegation).
+
+7. OpenJarvis-Derived Phase 10 Routing, Learning & Offline Components (Apache-2.0)
+-----------------------------------------------------------------------------------
+The smart model routing, adaptive learning, and local/offline intelligence package
+under `backend/app/phase10/` adapts architecture and pure-Python modules from
+OpenJarvis (https://github.com/open-jarvis/openjarvis), licensed under the
+Apache License, Version 2.0:
+
+  - `backend/app/phase10/router.py`:
+    Adapted from `openjarvis/learning/routing/{heuristics.py, learned.py, policy.py}`
+    (ComplexityQueryAnalyzer, capability/quota HeuristicRouter, and TraceStore-backed
+    empirical model selection across Gemini, Groq, optional Ollama, and offline RAG).
+  - `backend/app/phase10/learning.py`:
+    Adapted from `openjarvis/learning/` (empirical TraceStore aggregation, failure
+    pattern detection, reusable execution strategy hints, user feedback integration,
+    and Phase 4 ResponseEvaluator scoring).
+  - `backend/app/phase10/offline.py`:
+    Adapted from `openjarvis/engines/ollama` & local inference patterns (RAM-guarded
+    optional Ollama connector, cached Faster-Whisper offline STT, Windows SAPI5 TTS
+    secondary fallback, and offline FTS5 local assistant responder).
+
+Also uses `dulwich` (dual-licensed Apache License 2.0 / GPL-2.0-or-later) for
+pure-Python in-workspace Git inspection & commits under `backend/app/phase6/git_ops.py`.
+
+Apache License 2.0 terms apply to the adapted derivative code in those files.
+See http://www.apache.org/licenses/LICENSE-2.0 for the full license text.
