@@ -2,6 +2,8 @@ from .automation.desktop_init import init_desktop
 init_desktop()
 
 import logging
+import os
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +24,20 @@ from .phase8.routes import router as phase8_router
 from .phase9.routes import router as phase9_router
 from .phase10.routes import router as phase10_router
 from .phase11.routes import router as phase11_router
+from .phase12.routes import router as phase12_router
+from .phase13.routes import router as phase13_router
+from .phase14.routes import router as phase14_router
+from .phase15.routes import router as phase15_router
+from .phase16.routes import router as phase16_router
+from .phase17.routes import router as phase17_router
+from .phase18.routes import router as phase18_router
+from .phase19.routes import router as phase19_router
+from .phase21.routes import router as phase21_router
+from .phase22.routes import router as phase22_router
+from .phase19.telegram_bridge import telegram_bridge
+from .phase16.connectivity import connectivity_monitor
+from .phase16.desktop_orb import orb_manager
+from .phase16.identity import identity_manager
 from .phase10.lifecycle import lifecycle_manager
 from .websocket.manager import manager
 
@@ -43,10 +59,26 @@ async def lifespan(_app: FastAPI):
     logger.info(f"Personal Voice ID: {settings.FISH_VOICE_ID}")
     logger.info("=" * 60)
     reminder_scheduler.start()
+    identity_manager.sync_orb_file()
+    connectivity_monitor.start()
+    in_test_harness = bool(os.getenv("PYTEST_CURRENT_TEST")) or any(
+        "pytest" in str(a).lower() or "unittest" in str(a).lower() for a in sys.argv
+    )
+    if not in_test_harness:
+        if telegram_bridge.is_configured and telegram_bridge.is_paired and telegram_bridge._enabled:
+            telegram_bridge.start()
     try:
         yield
     finally:
+        telegram_bridge.stop()
+        connectivity_monitor.stop()
+        orb_manager.stop()
         await reminder_scheduler.stop()
+        try:
+            from .phase13.interruption import global_escape_hook
+            global_escape_hook.stop()
+        except Exception:
+            pass
         try:
             lifecycle_manager.shutdown_cleanup()
         except Exception:
@@ -88,6 +120,16 @@ app.include_router(phase8_router)
 app.include_router(phase9_router)
 app.include_router(phase10_router)
 app.include_router(phase11_router)
+app.include_router(phase12_router)
+app.include_router(phase13_router)
+app.include_router(phase14_router)
+app.include_router(phase15_router)
+app.include_router(phase16_router)
+app.include_router(phase17_router)
+app.include_router(phase18_router)
+app.include_router(phase19_router)
+app.include_router(phase21_router)
+app.include_router(phase22_router)
 
 # Mount WebSocket endpoint
 @app.websocket("/ws")

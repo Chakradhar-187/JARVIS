@@ -16,6 +16,40 @@ let analyser: AnalyserNode | null = null
 let buf: Uint8Array | null = null
 let releasedForTts = false
 let lastMicReleaseAt = 0
+const MIC_PREF_KEY = 'jarvis.micDeviceId'
+let preferredMicDeviceId =
+  typeof localStorage !== 'undefined' ? localStorage.getItem(MIC_PREF_KEY) || 'default' : 'default'
+
+export function getPreferredMicDeviceId(): string {
+  return preferredMicDeviceId
+}
+
+export function setPreferredMicDeviceId(deviceId: string): void {
+  const next = (deviceId || 'default').trim() || 'default'
+  const changed = next !== preferredMicDeviceId
+  preferredMicDeviceId = next
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(MIC_PREF_KEY, next)
+  }
+  // Re-open stream on next capture if user switched between laptop & Bluetooth mic
+  if (changed && stream) {
+    stream.getAudioTracks().forEach((t) => {
+      try {
+        t.stop()
+      } catch {
+        // ignore
+      }
+    })
+    stream = null
+    if (!releasedForTts && analyser) {
+      analyser = null
+      if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {})
+      ctx = null
+      buf = null
+      void startAnalyser().catch(() => {})
+    }
+  }
+}
 
 /** Timestamp (performance.now) when the mic stream was last stopped for Bluetooth A2DP switch. */
 export function getLastMicReleaseAt(): number {
@@ -26,13 +60,22 @@ export async function getMic(): Promise<MediaStream> {
   if (stream && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
     return stream
   }
-  stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  })
+  const baseAudio: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio:
+        preferredMicDeviceId && preferredMicDeviceId !== 'default'
+          ? { ...baseAudio, deviceId: { ideal: preferredMicDeviceId } }
+          : baseAudio,
+    })
+  } catch {
+    // Graceful recovery if preferred Bluetooth mic disconnected
+    stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio })
+  }
   return stream
 }
 

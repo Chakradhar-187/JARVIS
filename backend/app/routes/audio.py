@@ -16,16 +16,21 @@ router = APIRouter(
 class TtsRequest(BaseModel):
     text: str = Field(..., min_length=1)
     format: Optional[str] = "mp3"
+    purpose: Optional[str] = "response"
+    identity: Optional[str] = None
+    online: Optional[bool] = None
+    force_fresh: bool = False
 
 
 @router.post("/transcribe")
 async def transcribe(
     file: UploadFile = File(...),
+    language: str = Form("en"),
 ):
     try:
         audio_bytes = await file.read()
         mime_type = file.content_type or "audio/webm"
-        result = await speech_service.transcribe_audio(audio_bytes, mime_type)
+        result = await speech_service.transcribe_audio(audio_bytes, mime_type, language="en", prefer_fast_stt=True)
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Transcription failed: {e}")
@@ -33,64 +38,38 @@ async def transcribe(
 
 @router.post("/tts")
 async def text_to_speech(request: TtsRequest):
-    from ..phase11.local_llm import local_llm_engine
+    from ..phase16.voice_engine import dual_voice_engine
 
-    # Offline boundary: skip Fish Audio when offline and use local SAPI5 WAV directly
-    if fish_audio_service.is_available and not local_llm_engine.is_effectively_offline():
-        try:
-            # Clean unmodified MP3 bytes from Fish Audio; frontend audioService prepends
-            # a mathematically exact PCM silence buffer after decoding for Bluetooth A2DP warmup.
-            audio_bytes = await fish_audio_service.generate_speech(request.text, request.format)
-            return Response(
-                content=audio_bytes,
-                media_type="audio/mpeg",
-                headers={"X-Jarvis-TTS-Provider": "fish_audio"},
-            )
-        except Exception as e:
-            # Fall back smoothly to Windows SAPI5 offline TTS only if Fish Audio is unreachable
-            import asyncio
-            try:
-                from ..phase10.offline import offline_intelligence
-
-                wav_bytes = await asyncio.to_thread(offline_intelligence.synthesize_offline_tts_wav, request.text)
-                if wav_bytes:
-                    return Response(
-                        content=wav_bytes,
-                        media_type="audio/wav",
-                        headers={"X-Jarvis-TTS-Provider": "sapi5_offline"},
-                    )
-            except Exception:
-                pass
-            raise HTTPException(status_code=500, detail=f"TTS generation error: {e}")
-
-    # Offline fallback if Fish Audio key is absent
-    import asyncio
     try:
-        from ..phase10.offline import offline_intelligence
-
-        wav_bytes = await asyncio.to_thread(offline_intelligence.synthesize_offline_tts_wav, request.text)
-        if wav_bytes:
-            return Response(
-                content=wav_bytes,
-                media_type="audio/wav",
-                headers={"X-Jarvis-TTS-Provider": "sapi5_offline"},
-            )
-    except Exception:
-        pass
-    raise HTTPException(status_code=503, detail="Fish Audio is not configured and offline SAPI5 fallback failed.")
+        res = await dual_voice_engine.synthesize(
+            request.text,
+            identity=request.identity,
+            purpose=request.purpose or "response",
+            online=request.online,
+            fmt=request.format or "mp3",
+            force_fresh=request.force_fresh,
+        )
+        return Response(
+            content=res.audio_bytes,
+            media_type=res.media_type,
+            headers=res.headers(),
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"TTS generation error: {e}")
 
 
 @router.get("/test-voice")
-async def test_voice(lang: str = Query("en", pattern="^(en)$")):
+async def test_voice(lang: str = Query("en", pattern="^en$")):
     """
-    Test personal voice on the required sample English sentence:
-    - English: 'Hello! I am JARVIS, your personal AI assistant. How may I help you today?'
+    Test personal voice (English-only).
     """
     if not fish_audio_service.is_available:
         raise HTTPException(status_code=503, detail="Fish Audio is not configured.")
     try:
         audio_bytes = await fish_audio_service.test_voice(lang)
-        prompt_used = TEST_PROMPTS.get(lang, "")
+        prompt_used = TEST_PROMPTS.get(lang, TEST_PROMPTS["en"])
         headers = {
             "Content-Disposition": f'inline; filename="jarvis_test_{lang}.mp3"',
             "X-Jarvis-Voice-Id": settings.FISH_VOICE_ID,

@@ -909,6 +909,8 @@ class KnowledgeStore:
                 clean_text = scan["wrapped_text"] if not scan["clean"] else text[:40000]
                 if is_doc_sensitive:
                     clean_text = strip_credentials(clean_text)
+                from ..security.redaction import redact_for_cloud
+                clean_text, _ = redact_for_cloud(clean_text, mode="rag_index")
                 chunks = chunk_document_text(clean_text)
                 if not chunks:
                     continue
@@ -965,6 +967,53 @@ class KnowledgeStore:
             "errors": errors,
         }
 
+    def index_virtual_document(
+        self,
+        *,
+        virtual_path: str,
+        name: str,
+        markdown_text: str,
+        sha256: str,
+    ) -> Dict[str, Any]:
+        """Index pre-extracted sanitized document text (with # Page N headings) into FTS5 RAG."""
+        from ..security.redaction import redact_for_cloud
+
+        raw = (markdown_text or "").strip()
+        if not raw:
+            return {"success": False, "error": "Empty document text."}
+        clean_text, red_cats = redact_for_cloud(raw[:120000], mode="rag_pdf")
+        scan = injection_scanner.wrap_untrusted(f"rag:{name}", clean_text)
+        final_text = scan["wrapped_text"] if not scan["clean"] else clean_text
+        chunks = chunk_document_text(final_text)
+        if not chunks:
+            return {"success": False, "error": "No indexable chunks produced."}
+
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM knowledge_docs WHERE path = ?", (virtual_path,))
+                conn.execute(
+                    "DELETE FROM knowledge_chunks WHERE doc_id NOT IN (SELECT doc_id FROM knowledge_docs)"
+                )
+                cur = conn.execute(
+                    "INSERT INTO knowledge_docs(path, name, sha256, chunk_count, cloud_embedding_approved, indexed_at) VALUES (?,?,?,?,?,?)",
+                    (virtual_path, name, sha256, len(chunks), 0, now),
+                )
+                doc_id = int(cur.lastrowid)
+                for ch in chunks:
+                    conn.execute(
+                        """
+                        INSERT INTO knowledge_chunks(doc_id, chunk_index, start_line, end_line, heading, name, content, embedding)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        """,
+                        (doc_id, ch["chunk_index"], ch["start_line"], ch["end_line"], ch["heading"], name, ch["content"], None),
+                    )
+                conn.commit()
+                return {"success": True, "doc_id": doc_id, "chunks": len(chunks), "redacted_categories": red_cats}
+            finally:
+                conn.close()
+
     def search(
         self,
         query: str,
@@ -1003,16 +1052,18 @@ class KnowledgeStore:
             for rank, row in enumerate(bm25_hits):
                 cid = int(row["id"])
                 rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank)
+                head = str(row["heading"] or "").strip()
+                cite_loc = f"{head}, L{row['start_line']}-L{row['end_line']}" if head else f"L{row['start_line']}-L{row['end_line']}"
                 chunk_map[cid] = {
                     "id": cid,
                     "doc_id": row["doc_id"],
                     "path": row["path"],
                     "name": row["name"],
-                    "heading": row["heading"],
+                    "heading": head,
                     "start_line": row["start_line"],
                     "end_line": row["end_line"],
                     "content": row["content"],
-                    "citation": f"{row['name']} (L{row['start_line']}-L{row['end_line']})",
+                    "citation": f"{row['name']} ({cite_loc})",
                 }
 
             # Optional vector ranking fusion ONLY when approved embeddings exist & query is non-sensitive
@@ -1040,16 +1091,18 @@ class KnowledgeStore:
                             cid = int(vr["id"])
                             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank)
                             if cid not in chunk_map:
+                                v_head = str(vr["heading"] or "").strip()
+                                v_loc = f"{v_head}, L{vr['start_line']}-L{vr['end_line']}" if v_head else f"L{vr['start_line']}-L{vr['end_line']}"
                                 chunk_map[cid] = {
                                     "id": cid,
                                     "doc_id": vr["doc_id"],
                                     "path": vr["path"],
                                     "name": vr["name"],
-                                    "heading": vr["heading"],
+                                    "heading": v_head,
                                     "start_line": vr["start_line"],
                                     "end_line": vr["end_line"],
                                     "content": vr["content"],
-                                    "citation": f"{vr['name']} (L{vr['start_line']}-L{vr['end_line']})",
+                                    "citation": f"{vr['name']} ({v_loc})",
                                 }
 
             ranked_ids = sorted(rrf_scores.keys(), key=lambda k: rrf_scores[k], reverse=True)[:limit]
@@ -1092,6 +1145,12 @@ class MemoryRagCoordinator:
         self.memory = Phase8MemoryStore()
         self.knowledge = KnowledgeStore()
         self.extractor = AsyncFactExtractor(self.memory)
+
+    def search_knowledge(self, query: str, *, limit: int = 5) -> List[Dict[str, Any]]:
+        return self.knowledge.search(query, limit=limit, use_vector=True)
+
+    def search_memories(self, query: str, *, limit: int = 5) -> List[Dict[str, Any]]:
+        return self.memory.search(query, limit=limit)
 
     def build_context_block(
         self,

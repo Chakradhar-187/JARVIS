@@ -87,6 +87,19 @@ class Settings:
     GROQ_MODEL: str = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
     FALLBACK_TO_GROQ: bool = os.getenv("FALLBACK_TO_GROQ", "true").lower() in ("true", "1", "yes")
 
+    # Optional Free-Only AI: NVIDIA Nemotron (Build/NIM) & OpenRouter (:free)
+    ENV_PATH: Path = ENV_PATH
+    NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "") or os.getenv("NIM_API_KEY", "")
+    NVIDIA_API_BASE: str = os.getenv("NVIDIA_API_BASE", "https://integrate.api.nvidia.com/v1")
+    NVIDIA_MODEL: str = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
+    OPENROUTER_MODEL: str = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free")
+
+    # Optional Phase 19/20 Secure Telegram Bridge (long polling, paired-only)
+    TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    TELEGRAM_USER_ID: str = os.getenv("TELEGRAM_USER_ID", "")
+    TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
+
     # Speech Output: Fish Audio
     FISH_API_KEY: str = os.getenv("FISH_API_KEY", "")
     FISH_VOICE_ID: str = os.getenv("FISH_VOICE_ID", "")

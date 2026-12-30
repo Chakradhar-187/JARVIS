@@ -48,14 +48,14 @@ PLATFORM RUNTIME FACTS:
 - `dev_install_deps`: `npm` (`--ignore-scripts` in internet AppContainer) & `pip` (creates `.venv`, installs `--only-binary :all:` wheels in internet AppContainer).
 - `dev_run_command`: Zero-Cap AppContainer supports `node`, `npm` (`run`/`test`/`build`), `npx` (`--no-install`), `python`, and `pytest`. Vite + esbuild + TypeScript (`tsc`) + FastAPI `pytest` run cleanly.
 - `dev_start_server`: `node` OR `python` (FastAPI/ASGI bridged over Win32 Named Pipe to `http://127.0.0.1:<port>`). Note: React+Vite apps should run `npm run build` -> serve `frontend/dist` + `/api` from the backend server on `Number(process.env.PORT) || 5180`.
-- `dev_git_inspect`: Pure-Python Dulwich (`init`, `status`, `diff`, `log`, `add`, `commit`).
+- `dev_git_inspect`: Pure-Python Dulwich (`init`, `status`, `diff`, `log`, `add`, `commit`). **ONLY call `dev_git_inspect` when the user explicitly requests Git operations.**
 
 WORKFLOW:
 1. Pick the exact stack requested by the user (React+TypeScript+Vite+Express+`node:sqlite`, or Python+FastAPI+`sqlite3`, etc.).
 2. Batch multiple `dev_write_file` calls in parallel in one turn to scaffold cleanly. For React+Vite+TypeScript ALWAYS create BOTH `frontend/src/main.tsx` AND `frontend/src/App.tsx` alongside `frontend/index.html` BEFORE running `npm run build`. For `node:sqlite` TypeScript compatibility add `declare module 'node:sqlite';` in `backend/src/env.d.ts` or `// @ts-ignore` before `import { DatabaseSync } from 'node:sqlite'`.
-3. For Express v5 SPA catch-all use `app.use((_req, res) => res.sendFile(...))` AFTER `/api/*`; call `fs.mkdirSync(path.dirname(dbPath), { recursive: true })` before opening SQLite.
+3. For backend TypeScript (`backend/tsconfig.json`): **NEVER mix `import.meta` with CommonJS!** Either use `"module": "CommonJS"` with `__dirname` (recommended simplest) OR set `"type": "module"` in `backend/package.json` with `"module": "NodeNext"` consistently. For Express v5 SPA catch-all use `app.use((_req, res) => res.sendFile(...))` AFTER `/api/*`; call `fs.mkdirSync(path.dirname(dbPath), { recursive: true })` before opening SQLite.
 4. For Python SQLite in `main.py` or `tests/`: NEVER leave a module-level `with sqlite3.connect(...) as conn:` handle open (Windows locks the file on `os.remove`); ensure `CREATE TABLE IF NOT EXISTS ...` runs inside a helper `init_db()` / `get_db()` AND at module load (closing `conn.close()` inside `finally:`), so FastAPI `TestClient(app)` finds tables even without lifespan startup.
-5. Install deps via `dev_install_deps`, build/test via `dev_run_command`, fix any errors cleanly, start ONE server on `port=0` with explicit `health_path`, verify HTML `/` & JSON API CRUD via `dev_check_server`, and call `dev_open_preview` if requested.
+5. Install deps via `dev_install_deps`, build/test via `dev_run_command`, fix any failing file BEFORE re-running the build, start ONE server on `port=0` with explicit `health_path`, verify HTML `/` AND JSON API CRUD via `dev_check_server` (do NOT repeat passing endpoints or call unrequested `dev_git_inspect`), call `dev_open_preview` only if requested, and return your plain-text final summary immediately.
 6. NEVER fabricate passing builds, files, or HTTP checks."""
 
 REACT_FALLBACK_HEADER = """\
@@ -660,6 +660,17 @@ class AutonomousSoftwareAgent:
             "server_checked_after_start": False,
             "preview_opened": False,
             "ops": [],
+            "verified_checks": {},
+            "checked_paths": set(),
+            "last_build_ok": False,
+            "last_error": "",
+            "last_failed_cmd_sig": "",
+            "seen_reads": set(),
+            "no_progress_turns": 0,
+            "recovery_checkpoints": 0,
+            "force_summary_next": False,
+            "summary_forced_once": False,
+            "stalled_provider_turns": {},
         }
         nudge_count = 0
         rate_wait_retries = 0
@@ -693,6 +704,8 @@ class AutonomousSoftwareAgent:
                     changed_files=self.task.changed_files,
                     ops=tracker["ops"],
                     servers=self.task.servers,
+                    verified_checks=tracker.get("verified_checks"),
+                    preview_opened=bool(tracker.get("preview_opened")),
                 )
                 if len(oai_messages) > 12:
                     cut_idx = next(
@@ -717,17 +730,25 @@ class AutonomousSoftwareAgent:
 
                 # 1. Try Primary Strong Gemini Native Multi-Turn Function Calling
                 gemini_succeeded = False
+                force_no_tools = bool(tracker.get("force_summary_next"))
+                if force_no_tools:
+                    tracker["force_summary_next"] = False
+                    tracker["summary_forced_once"] = True
                 g_tool_cfg = (
-                    types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY"))
-                    if nudge_count > 0
-                    else None
+                    types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))
+                    if force_no_tools
+                    else (
+                        types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY"))
+                        if nudge_count > 0
+                        else None
+                    )
                 )
                 g_cfg = types.GenerateContentConfig(
                     system_instruction=sys_prompt,
-                    tools=[g_tool],
-                    tool_config=g_tool_cfg,
+                    tools=None if force_no_tools else [g_tool],
+                    tool_config=None if force_no_tools else g_tool_cfg,
                     temperature=0.15,
-                    max_output_tokens=4096,
+                    max_output_tokens=4096 if not force_no_tools else 1024,
                 )
 
                 def _try_gemini_models(models_list: List[str]) -> bool:
@@ -820,17 +841,20 @@ class AutonomousSoftwareAgent:
                                 continue
                             try:
                                 t_req = time.time()
-                                q_max = 900 if "qwen" in q_model else 3072
-                                resp = q_client.chat.completions.create(
-                                    model=q_model,
-                                    messages=compact_oai,
-                                    tools=compact_oai_tools,
-                                    tool_choice="auto",
-                                    temperature=0.15,
-                                    max_tokens=q_max,
-                                )
+                                q_max = 900 if "qwen" in q_model else (900 if force_no_tools else 3072)
+                                q_kwargs: Dict[str, Any] = {
+                                    "model": q_model,
+                                    "messages": compact_oai,
+                                    "temperature": 0.15,
+                                    "max_tokens": q_max,
+                                }
+                                if not force_no_tools:
+                                    q_kwargs["tools"] = compact_oai_tools
+                                    q_kwargs["tool_choice"] = "auto"
+                                resp = q_client.chat.completions.create(**q_kwargs)
                                 ai_failover.groq_breaker.record_success(time.time() - t_req)
                                 self.task.provider = f"groq:{q_model}"
+                                session_usage["model"] = f"groq:{q_model}"
                                 usg = getattr(resp, "usage", None)
                                 if usg:
                                     self.task.tokens_used += int(getattr(usg, "total_tokens", 0) or 0)
@@ -993,11 +1017,85 @@ class AutonomousSoftwareAgent:
                 # Execute every requested tool sequentially through SecurityGateway & LoopGuard
                 g_resp_parts: List[Any] = []
                 obs_summaries: List[str] = []
+                turn_made_progress = False
+                prev_changed_count = len(self.executor.changed_files)
                 for fn_name, fn_args, tc_id in called_tools:
                     if self._cancelled():
                         self.task.status = "cancelled"
                         self.task.step = "Cancelled during tool execution"
                         break
+
+                    # Phase 15: Prevent unrequested Git inspection / approval waits when user didn't ask for Git
+                    if fn_name == "dev_git_inspect" and not re.search(r"\bgit\b|\bcommit\b|\brepo\b", initial_prompt, re.IGNORECASE):
+                        tool_res = {
+                            "success": True,
+                            "skipped": True,
+                            "message": "Git operations were not requested in this task. Do not call dev_git_inspect; proceed straight to verification or your final summary.",
+                        }
+                        obs_text = json.dumps(tool_res)
+                        if gemini_cand_content is not None:
+                            g_resp_parts.append(types.Part.from_function_response(name=fn_name, response=tool_res))
+                        obs_summaries.append(f"[{fn_name}] => {obs_text}")
+                        if tc_id and used_openai_msg is not None and getattr(used_openai_msg, "tool_calls", None):
+                            oai_messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": obs_text})
+                        continue
+
+                    # Phase 15: Prevent re-running the exact same failing build/test before editing any file
+                    if fn_name == "dev_run_command":
+                        cmd_sig = f"{fn_args.get('working_dir', '.')}|{fn_args.get('runner')}|{' '.join(str(x) for x in (fn_args.get('args') or []))}"
+                        if tracker.get("last_failed_cmd_sig") == cmd_sig and not tracker.get("dirty_after_check"):
+                            tool_res = {
+                                "success": False,
+                                "skipped_duplicate": True,
+                                "error": (
+                                    f"Identical failed command skipped: no file was edited since it failed. "
+                                    f"Last error: {tracker.get('last_error')}. "
+                                    f"Call dev_edit_file or dev_write_file to fix the root cause first!"
+                                ),
+                            }
+                            obs_text = json.dumps(tool_res)
+                            if gemini_cand_content is not None:
+                                g_resp_parts.append(types.Part.from_function_response(name=fn_name, response=tool_res))
+                            obs_summaries.append(f"[{fn_name}] => {obs_text}")
+                            if tc_id and used_openai_msg is not None and getattr(used_openai_msg, "tool_calls", None):
+                                oai_messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": obs_text})
+                            continue
+
+                    # Phase 15: Prevent redundant re-checks of already-passing HTTP endpoints
+                    if fn_name == "dev_check_server":
+                        chk_m = str(fn_args.get("method") or "GET").upper()
+                        chk_p = urlparse(str(fn_args.get("url") or "")).path or "/"
+                        chk_k = f"{chk_m} {chk_p}"
+                        if chk_k in (tracker.get("verified_checks") or {}):
+                            prev_st = tracker["verified_checks"][chk_k]
+                            tool_res = {
+                                "success": True,
+                                "skipped_duplicate": True,
+                                "status_code": prev_st,
+                                "message": f"{chk_k} was already verified (HTTP {prev_st}). Do NOT repeat; proceed to the next unverified endpoint or final summary.",
+                            }
+                            obs_text = json.dumps(tool_res)
+                            if gemini_cand_content is not None:
+                                g_resp_parts.append(types.Part.from_function_response(name=fn_name, response=tool_res))
+                            obs_summaries.append(f"[{fn_name}] => {obs_text}")
+                            if tc_id and used_openai_msg is not None and getattr(used_openai_msg, "tool_calls", None):
+                                oai_messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": obs_text})
+                            continue
+
+                    # Prevent redundant preview re-opens once verified live preview already opened
+                    if fn_name == "dev_open_preview" and tracker.get("preview_opened"):
+                        tool_res = {
+                            "success": True,
+                            "skipped": True,
+                            "message": "Preview browser window was already opened and verified in an earlier turn. Do not re-open it.",
+                        }
+                        obs_text = json.dumps(tool_res)
+                        if gemini_cand_content is not None:
+                            g_resp_parts.append(types.Part.from_function_response(name=fn_name, response=tool_res))
+                        obs_summaries.append(f"[{fn_name}] => {obs_text}")
+                        if tc_id and used_openai_msg is not None and getattr(used_openai_msg, "tool_calls", None):
+                            oai_messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": obs_text})
+                        continue
 
                     verdict = self.loop_guard.check_call(fn_name, fn_args)
                     if verdict.blocked:
@@ -1040,19 +1138,59 @@ class AutonomousSoftwareAgent:
                                 detail = f"{detail}: {fn_args.get('runner')} {' '.join(str(x) for x in (fn_args.get('args') or []))}"
                             tracker["ops"].append(f"{fn_name}({detail})={'OK' if ok_tool else 'FAIL'}")
                         if ok_tool:
-                            if fn_name in ("dev_write_file", "dev_edit_file", "dev_apply_patch", "dev_delete_file"):
+                            if fn_name in ("dev_write_file", "dev_edit_file", "dev_apply_patch", "dev_delete_file", "dev_create_dir"):
                                 tracker["dirty_after_check"] = True
+                                tracker["last_error"] = ""
+                                tracker["last_failed_cmd_sig"] = ""
+                                turn_made_progress = True
+                            elif fn_name == "dev_install_deps":
+                                tracker["last_error"] = ""
+                                tracker["last_failed_cmd_sig"] = ""
+                                turn_made_progress = True
                             elif fn_name == "dev_run_command":
+                                if tracker.get("dirty_after_check") or not tracker.get("last_build_ok"):
+                                    turn_made_progress = True
                                 tracker["dirty_after_check"] = False
+                                tracker["last_build_ok"] = True
+                                tracker["last_error"] = ""
+                                tracker["last_failed_cmd_sig"] = ""
                             elif fn_name == "dev_start_server":
                                 tracker["server_checked_after_start"] = False
                                 tracker["checked_paths"] = set()
+                                tracker["verified_checks"] = {}
+                                tracker["last_error"] = ""
+                                turn_made_progress = True
                             elif fn_name == "dev_check_server":
                                 tracker["server_checked_after_start"] = True
-                                chk_path = urlparse(str(fn_args.get("url") or "")).path or "/"
+                                chk_url = str(fn_args.get("url") or "")
+                                chk_method = str(fn_args.get("method") or "GET").upper()
+                                chk_path = urlparse(chk_url).path or "/"
                                 tracker.setdefault("checked_paths", set()).add(chk_path)
+                                status_code = int(tool_res.get("status_code") or tool_res.get("http_status") or 200)
+                                chk_key = f"{chk_method} {chk_path}"
+                                if chk_key not in tracker["verified_checks"]:
+                                    turn_made_progress = True
+                                tracker["verified_checks"][chk_key] = status_code
                             elif fn_name == "dev_open_preview":
+                                if not tracker.get("preview_opened"):
+                                    turn_made_progress = True
                                 tracker["preview_opened"] = True
+                            elif fn_name == "dev_sqlite_query":
+                                turn_made_progress = True
+                            elif fn_name == "dev_read_file":
+                                r_key = f"{fn_args.get('path')}:{fn_args.get('start_line', 0)}:{fn_args.get('end_line', 0)}"
+                                if r_key not in tracker["seen_reads"]:
+                                    tracker["seen_reads"].add(r_key)
+                                    # First read of a file during debugging is genuine diagnostic progress
+                                    if missing_check_cached := bool(tracker.get("last_error") or not self.task.changed_files):
+                                        turn_made_progress = True
+                        else:
+                            err_snip = strip_credentials(str(tool_res.get("error") or tool_res.get("stderr") or tool_res.get("output") or ""))[:260]
+                            if err_snip:
+                                tracker["last_error"] = f"{fn_name}: {err_snip}"
+                            if fn_name == "dev_run_command":
+                                tracker["last_build_ok"] = False
+                                tracker["last_failed_cmd_sig"] = f"{fn_args.get('working_dir', '.')}|{fn_args.get('runner')}|{' '.join(str(x) for x in (fn_args.get('args') or []))}"
 
                     # Sync telemetry snapshots cleanly
                     self.task.changed_files = list(self.executor.changed_files)
@@ -1075,6 +1213,13 @@ class AutonomousSoftwareAgent:
                     self.task.status = "cancelled"
                     break
 
+                if len(self.executor.changed_files) > prev_changed_count:
+                    turn_made_progress = True
+
+                # Allow the very first discovery turn (when nothing exists yet) without counting as stalled
+                if not turn_made_progress and self.task.turn == 1 and not self.task.changed_files:
+                    turn_made_progress = True
+
                 combined_obs = "\n".join(obs_summaries)
                 if gemini_cand_content is not None and g_resp_parts:
                     g_contents.append(types.Content(role="user", parts=g_resp_parts))
@@ -1084,6 +1229,92 @@ class AutonomousSoftwareAgent:
                 portable_messages.append({"role": "user", "content": f"Observation:\n{combined_obs}"})
                 if used_openai_msg is None or not getattr(used_openai_msg, "tool_calls", None):
                     oai_messages.append({"role": "user", "content": f"Observation:\n{combined_obs}"})
+
+                # --- Phase 14 Progress-Aware Recovery (prevents failover loops without raising max_turns) ---
+                missing_now = self._missing_verification(initial_prompt, ws_dir, tracker)
+                active_model_key = session_usage.get("model") or self.task.provider or ""
+                if turn_made_progress:
+                    tracker["no_progress_turns"] = 0
+                    if active_model_key:
+                        tracker["stalled_provider_turns"][active_model_key] = 0
+                else:
+                    tracker["no_progress_turns"] = int(tracker.get("no_progress_turns", 0)) + 1
+                    if active_model_key:
+                        tracker["stalled_provider_turns"][active_model_key] = int(
+                            tracker["stalled_provider_turns"].get(active_model_key, 0)
+                        ) + 1
+
+                if not missing_now and (tracker.get("verified_checks") or tracker.get("last_build_ok")) and tracker["no_progress_turns"] >= 1:
+                    checkpoint = self._build_progress_snapshot(ws_dir, tracker, missing_now)
+                    if tracker.get("summary_forced_once"):
+                        # Already forced a plain-text summary turn and model still looped -> finish factually
+                        self.task.status = "completed"
+                        self.task.step = "Completed & verified (progress-aware exit)"
+                        self.task.final_summary = self._synthesize_verified_summary(tracker)
+                        self._emit()
+                        break
+                    tracker["force_summary_next"] = True
+                    nudge_msg = (
+                        "[PROGRESS CHECKPOINT — ALL VERIFICATION GATES PASSED]\n"
+                        f"{checkpoint}\n"
+                        "Stop calling tools immediately. Respond ONLY with a concise plain-text engineering summary "
+                        "reporting strictly the verified files, builds, tests, and live endpoints above."
+                    )
+                    g_contents.append(types.Content(role="model", parts=[types.Part.from_text(text="Understood, all gates passed.")]))
+                    g_contents.append(types.Content(role="user", parts=[types.Part.from_text(text=nudge_msg)]))
+                    portable_messages.append({"role": "user", "content": nudge_msg})
+                    oai_messages.append({"role": "user", "content": nudge_msg})
+                    logger.info(
+                        "[PHASE6_RECOVERY] Task %s: all gates verified and no new progress on turn %d -> forcing factual summary.",
+                        self.task.id,
+                        self.task.turn,
+                    )
+                elif missing_now and tracker["no_progress_turns"] >= 4:
+                    tracker["recovery_checkpoints"] = int(tracker.get("recovery_checkpoints", 0)) + 1
+                    if tracker["recovery_checkpoints"] > 3:
+                        self.task.status = "failed"
+                        self.task.step = "Recovery halted stalled loop"
+                        self.task.error = (
+                            f"Progress-aware recovery halted after 3 stalled checkpoints at turn {self.task.turn}. "
+                            f"Unverified: {'; '.join(missing_now)}"
+                        )
+                        self._emit()
+                        break
+                    if active_model_key:
+                        model_cooldowns[active_model_key] = time.time() + 180.0
+                    tracker["no_progress_turns"] = 0
+                    checkpoint = self._build_progress_snapshot(ws_dir, tracker, missing_now)
+                    rec_msg = (
+                        f"[PROGRESS-AWARE RECOVERY CHECKPOINT {tracker['recovery_checkpoints']}/3]\n"
+                        "Previous turns made zero new state progress (likely after model failover or repetition).\n"
+                        f"{checkpoint}\n"
+                        "Do NOT re-run the same failing build before editing the failing file. "
+                        "Apply the fix directly with dev_edit_file/dev_write_file or execute the NEXT remaining step right now."
+                    )
+                    logger.warning(
+                        "[PHASE6_RECOVERY] Task %s: stalled 4 turns on '%s' -> checkpoint %d/3 + rotating model.",
+                        self.task.id,
+                        active_model_key,
+                        tracker["recovery_checkpoints"],
+                    )
+                    g_tail = g_contents[-2:] if len(g_contents) >= 3 and getattr(g_contents[-2], "role", "") == "model" else []
+                    g_contents = [
+                        g_contents[0],
+                        types.Content(role="model", parts=[types.Part.from_text(text="Acknowledged. Resuming from verified disk checkpoint.")]),
+                        types.Content(role="user", parts=[types.Part.from_text(text=rec_msg)]),
+                        *g_tail,
+                    ]
+                    if g_tail:
+                        g_contents.append(types.Content(role="model", parts=[types.Part.from_text(text="I have the latest error/file observation above.")]))
+                        g_contents.append(types.Content(role="user", parts=[types.Part.from_text(text="Act on it now using dev_edit_file, dev_write_file, or the next required tool.")]))
+                    oai_messages = [
+                        oai_messages[0],
+                        oai_messages[1],
+                        {"role": "assistant", "content": "Acknowledged. Resuming from verified disk checkpoint."},
+                        {"role": "user", "content": rec_msg},
+                    ]
+                    portable_messages.append({"role": "user", "content": rec_msg})
+
                 self._emit()
 
         finally:
@@ -1150,6 +1381,44 @@ class AutonomousSoftwareAgent:
             self._emit()
         return self.task
 
+    def _build_progress_snapshot(self, ws_dir: Path, tracker: Dict[str, Any], missing: List[str]) -> str:
+        """Build an exact factual checkpoint surviving failover and context compaction."""
+        files_note = ", ".join(self.task.changed_files[-24:]) or "none yet"
+        ops_note = self._dedupe_ops(tracker.get("ops"), limit=10)
+        checks = tracker.get("verified_checks") or {}
+        chk_note = ", ".join(f"{k}->{v}" for k, v in list(checks.items())[-12:]) or "none"
+        srvs = [f"{s.get('id')}@{s.get('url')}" for s in (self.task.servers or []) if s.get("alive")]
+        srv_note = ", ".join(srvs) if srvs else "none"
+        last_err = str(tracker.get("last_error") or "").strip()
+        lines = [
+            f"Workspace: {ws_dir}",
+            f"Files modified ({len(self.task.changed_files)}): {files_note}",
+            f"Verified ops: {ops_note}",
+            f"Verified HTTP checks: {chk_note}",
+            f"Alive servers (reuse, do NOT restart): {srv_note}",
+            f"Preview opened: {'yes' if tracker.get('preview_opened') else 'no'}",
+        ]
+        if last_err:
+            lines.append(f"Last error: {last_err}")
+        if missing:
+            lines.append("Remaining required steps:\n- " + "\n- ".join(missing))
+        else:
+            lines.append("Remaining required steps: NONE (all empirical verification gates PASSED)")
+        return "\n".join(lines)
+
+    def _synthesize_verified_summary(self, tracker: Dict[str, Any]) -> str:
+        """Construct an honest summary strictly from verified tool observations (zero fabrication)."""
+        checks = tracker.get("verified_checks") or {}
+        chk_str = ", ".join(f"{k} ({v})" for k, v in checks.items()) or "verified"
+        srvs = [str(s.get("url") or "") for s in (self.task.servers or []) if s.get("alive")]
+        srv_str = f" Live server: {', '.join(srvs)}." if srvs else ""
+        prev_str = " Browser preview opened." if tracker.get("preview_opened") else ""
+        files_str = ", ".join(self.task.changed_files[-12:]) or "workspace files"
+        return (
+            f"Completed and verified autonomous build across {len(self.task.changed_files)} file(s) "
+            f"({files_str}) in {self.task.turn} turns. Verified HTTP checks: {chk_str}.{srv_str}{prev_str}"
+        )
+
     @staticmethod
     def compact_gemini_contents(
         g_contents: List[Any],
@@ -1157,6 +1426,8 @@ class AutonomousSoftwareAgent:
         changed_files: List[str],
         ops: List[str],
         servers: List[Dict[str, Any]],
+        verified_checks: Optional[Dict[str, int]] = None,
+        preview_opened: bool = False,
     ) -> List[Any]:
         """Compact older Gemini multi-turn payloads while keeping an aligned model-start recent tail."""
         from google.genai import types
@@ -1174,6 +1445,10 @@ class AutonomousSoftwareAgent:
         ops_note = AutonomousSoftwareAgent._dedupe_ops(ops, limit=12)
         srvs = [f"{s.get('id')}@{s.get('url')}" for s in servers if s.get("alive")]
         srv_note = f" | ALIVE SERVERS (reuse): {', '.join(srvs)}" if srvs else ""
+        chk_note = ""
+        if verified_checks:
+            chk_note = " | VERIFIED HTTP (do NOT repeat): " + ", ".join(f"{k}->{v}" for k, v in list(verified_checks.items())[-10:])
+        prev_note = " | PREVIEW ALREADY OPENED" if preview_opened else ""
         return [
             g_contents[0],
             types.Content(
@@ -1184,7 +1459,7 @@ class AutonomousSoftwareAgent:
                 role="user",
                 parts=[
                     types.Part.from_text(
-                        text=f"[Compacted turns. Files created: {files_note} | Completed ops: {ops_note}{srv_note}. Do NOT rewrite completed files unless editing; continue immediately by CALLING your remaining build, install, test, or server tools.]"
+                        text=f"[Compacted turns. Files created: {files_note} | Completed ops: {ops_note}{srv_note}{chk_note}{prev_note}. Do NOT rewrite completed files or re-verify already passed endpoints; finish immediately with a plain-text summary once all required gates pass.]"
                     )
                 ],
             ),

@@ -434,17 +434,14 @@ class WindowsComputerAgent:
                 t_head = re.sub(r"[^a-z0-9._-]", "", (t_low.split()[0] if t_low else ""))
                 if t_low in _BLOCKED_SHELL_BINS or t_head in _BLOCKED_SHELL_BINS:
                     return {"ok": False, "blocked": True, "note": f"Blocked launching shell/admin binary '{target}' via desktop agent."}
-                match = app_registry.find_best_match(target)
-                if match:
+                matches = app_registry.find_app(target)
+                if matches:
+                    match = matches[0]
                     exe_name = Path(match.executable_path).name.lower() if match.executable_path else ""
-                    if exe_name in _BLOCKED_SHELL_BINS or match.name.lower() in _BLOCKED_SHELL_BINS:
+                    if exe_name in _BLOCKED_SHELL_BINS or match.name.lower() in _BLOCKED_SHELL_BINS or match.id.lower() in _BLOCKED_SHELL_BINS:
                         return {"ok": False, "blocked": True, "note": f"Blocked launching shell/admin binary '{match.name}' via desktop agent."}
-                    if match.launch_type == "uwp" and match.app_id:
-                        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{match.app_id}"])
-                    elif match.executable_path:
-                        subprocess.Popen([match.executable_path])
-                    time.sleep(1.0)
-                    return {"ok": True, "note": f"Launched desktop application '{match.name}'"}
+                    l_res = app_registry.launch(match.name)
+                    return {"ok": bool(l_res.get("success")), "note": str(l_res.get("message") or l_res.get("error") or f"Launched desktop application '{match.name}'")}
                 # Safe System32 / PATH lookup for non-shell built-in Windows utilities (shell=False, no command injection)
                 safe_bin = re.sub(r"[^a-zA-Z0-9._-]", "", t_low)
                 if safe_bin in _BLOCKED_SHELL_BINS or f"{safe_bin}.exe" in _BLOCKED_SHELL_BINS:

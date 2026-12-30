@@ -454,18 +454,28 @@ class PendingActionManager:
             self.clear()
             return None
 
-        # ── Global Escape Hatch for WhatsApp pending states ──────────────────
-        # Allow "Close WhatsApp", "Open Notepad ...", "Can you see ...", "What is the weather", etc.
-        # without getting trapped in WhatsApp contact search!
+        # ── Global Topic-Shift & Cancellation Escape for WhatsApp pending states ──
+        # Never trap unrelated questions, PDF requests, Telugu/Tenglish commands, or
+        # math/research/topic changes inside an old WhatsApp clarification prompt!
         if task_type in ("awaiting_whatsapp_contact", "awaiting_whatsapp_message", "whatsapp_send_confirm"):
             if re.search(r"^(?:please\s+|jarvis\s+)?(?:close|exit|quit|terminate)\s+(?:the\s+)?whatsapp\b", tl):
                 from .whatsapp_automation import whatsapp_automation
                 return whatsapp_automation.close_whatsapp()
 
+            # Multilingual / English cancellation of pending state ("oddu", "vaddu", "aapu", "cancel")
+            if re.search(r"^(?:cancel|never\s*mind|forget\s+it|leave\s+it|stop\s+it|oddu|vaddu|aapu|chalu)\b", tl):
+                self.clear()
+                return {
+                    "handled": True,
+                    "action": "whatsapp_cancelled",
+                    "speech_response": "Cancelled the pending WhatsApp action, sir.",
+                }
+
             is_explicit_chat_switch = bool(re.search(r"\bchat\b", tl) and "whatsapp" not in tl and "notepad" not in tl)
-            if not is_explicit_chat_switch and (
-                re.search(r"\b(?:notepad|chrome|youtube|calculator|weather|time|camera|screenshot|screen|email|mail|gmail|brightness|volume|mute|unmute)\b", tl)
-                or re.search(r"\b(?:can you see|see me|see my screen|what is on my screen|find my|open file)\b", tl)
+            # Clear topic shifts into non-WhatsApp domains
+            is_domain_escape = bool(
+                re.search(r"\b(?:notepad|chrome|youtube|calculator|weather|time|camera|screenshot|screen|email|mail|gmail|brightness|volume|mute|unmute|pdf|document|summarize|compare|research|workspace)\b", tl)
+                or re.search(r"\b(?:can you see|see me|see my screen|what is on my screen|find my|open file|launch my browser|browse the internet)\b", tl)
                 or re.search(r"\b(?:unread|who sent|from whom|new messages?)\b", tl)
                 or re.search(r"\b(?:what did .+? send|read .+? messages?|open unread)\b", tl)
                 or re.search(r"\b(?:remove|delete|erase|clear)\s+(?:the\s+)?(?:line|lines|from line|text|all|typed|draft)\b", tl)
@@ -474,8 +484,19 @@ class PendingActionManager:
                 or re.search(r"\bclose\s+(?:it|that|this|the\s+(?:file|app|window))\b", tl)
                 or re.search(r"\b(?:search(?:\s+for)?\s+.+?\s+in|search inside)\b", tl)
                 or re.search(r"\b(?:what brand|company name|what am i holding|what is this)\b", tl)
-            ):
-                logger.info(f"Global command escape from pending state '{task_type}': {user_text!r}")
+                or re.search(r"\b(?:cheyi|kavali|cheppu|penchu|thagginchu)\b", tl)
+                or re.search(r"\b\d+\s*(?:[\+\-\*\/x]|plus|minus|times|divided\s+by|percent)\s*\d+\b", tl)
+            )
+            # In contact prompt specifically, clear factual questions (ending in '?' or >5 words not naming a contact) indicate topic shift
+            if task_type == "awaiting_whatsapp_contact" and not is_explicit_chat_switch:
+                looks_like_question = tl.endswith("?") or bool(
+                    re.match(r"^(?:what|who|where|when|why|how|explain|tell\s+me|summarize|compare|is\s+there|can\s+you)\b", tl)
+                )
+                if looks_like_question and not re.search(r"\b(?:contact|whatsapp|message|chat|call)\b", tl):
+                    is_domain_escape = True
+
+            if not is_explicit_chat_switch and is_domain_escape:
+                logger.info(f"Global command/topic-shift escape from pending state '{task_type}': {user_text!r}")
                 self.clear()
                 return None
 

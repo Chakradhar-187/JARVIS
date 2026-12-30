@@ -7,9 +7,10 @@ from ..config import settings
 
 logger = logging.getLogger("jarvis.groq")
 
+GROQ_FAST_MODEL = "openai/gpt-oss-20b"
 GROQ_FALLBACK_MODELS = [
-    "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
 ]
 
 
@@ -29,9 +30,9 @@ class GroqService:
             except Exception as e:
                 logger.error(f"Failed to initialize Groq client: {e}")
 
-    def _candidate_models(self) -> List[str]:
+    def _candidate_models(self, preferred_model: Optional[str] = None) -> List[str]:
         models: List[str] = []
-        for m in [self.model, *GROQ_FALLBACK_MODELS]:
+        for m in [preferred_model, self.model, *GROQ_FALLBACK_MODELS]:
             if m and m not in models:
                 models.append(m)
         return models
@@ -69,25 +70,33 @@ class GroqService:
             logger.info("Groq failure simulation cleared.")
 
     def _build_messages(self, prompt: str, history: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, str]]:
-        messages = [{"role": "system", "content": settings.JARVIS_SYSTEM_PROMPT}]
+        from ..phase16.identity import identity_manager
+        from ..security.redaction import redact_for_cloud
+
+        messages = [{"role": "system", "content": identity_manager.get_system_prompt(offline=False)}]
         if history:
             for msg in history:
                 role = "user" if msg.get("role") == "user" else "assistant"
                 content = msg.get("content", "").strip()
                 if content:
-                    messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": prompt})
+                    clean_hist, _ = redact_for_cloud(content, mode="cloud_history")
+                    messages.append({"role": role, "content": clean_hist})
+        clean_prompt, _ = redact_for_cloud(prompt, mode="cloud_prompt")
+        messages.append({"role": "user", "content": clean_prompt})
         return messages
 
     async def generate_response(
-        self, prompt: str, history: Optional[List[Dict[str, str]]] = None
+        self,
+        prompt: str,
+        history: Optional[List[Dict[str, str]]] = None,
+        preferred_model: Optional[str] = None,
     ) -> str:
         if not self.is_available:
             raise RuntimeError("Groq API key is not configured or client failed to initialize.")
 
         messages = self._build_messages(prompt, history)
         last_err: Optional[Exception] = None
-        for model_name in self._candidate_models():
+        for model_name in self._candidate_models(preferred_model=preferred_model):
             try:
                 res = await asyncio.to_thread(
                     self.client.chat.completions.create,
@@ -116,14 +125,17 @@ class GroqService:
         raise RuntimeError("Groq returned empty output across all candidate models.")
 
     async def generate_response_stream(
-        self, prompt: str, history: Optional[List[Dict[str, str]]] = None
+        self,
+        prompt: str,
+        history: Optional[List[Dict[str, str]]] = None,
+        preferred_model: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         if not self.is_available:
             raise RuntimeError("Groq API key is not configured or client failed to initialize.")
 
         messages = self._build_messages(prompt, history)
         last_err: Optional[Exception] = None
-        for model_name in self._candidate_models():
+        for model_name in self._candidate_models(preferred_model=preferred_model):
             try:
                 queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
                 loop = asyncio.get_running_loop()

@@ -640,15 +640,15 @@ class AppRegistry:
                         os.startfile("notepad.exe")
                     except Exception:
                         pass
-                # Wait up to 4.0s for a real visible Notepad window
-                for _ in range(10):
-                    time.sleep(0.4)
+                # Wait up to 8.75s (25 x 0.35s) for a real visible Notepad window on cold launch
+                for _ in range(25):
+                    time.sleep(0.35)
                     np_w = next(
                         (
                             w for w in window_manager.list_windows()
                             if ("notepad" in w.process_name.lower() or "notepad" in w.title.lower())
                             and _w32g_np.IsWindowVisible(w.hwnd)
-                            and w.rect.get("width", 0) > 150
+                            and w.rect.get("width", 0) > 100
                         ),
                         None
                     )

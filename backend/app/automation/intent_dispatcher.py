@@ -2084,6 +2084,7 @@ class IntentDispatcher:
                     return {
                         "handled": True,
                         "action": "launch_app",
+                        "success": bool(launch_res.get("success")),
                         "result": launch_res,
                         "speech_response": (
                             f"{name} is now open, sir."
@@ -2097,6 +2098,15 @@ class IntentDispatcher:
             matched_profile, cleaned_after_profile = extract_chrome_profile(raw_target, chrome_profiles)
             inline_profile_query = matched_profile.get("name") if matched_profile else None
             cleaned_target = re.sub(r"\b(please|application|app|browser|website|site|jarvis|account|profile)\b", "", cleaned_after_profile).strip()
+            _GENERIC_POSSESSIVE = {"", "my", "the", "a", "an", "this", "that", "it", "our", "your", "some", "any", "favorite", "default", "web", "internet", "online", "something"}
+            if (
+                cleaned_target.lower().strip() in _GENERIC_POSSESSIVE
+                and "chrome" not in raw_target.lower()
+                and matched_profile is None
+            ):
+                # Do NOT treat "Launch my browser" as app 'my' -> Explorer 'my files' or https://www.my.com.
+                # Hand off cleanly to Semantic Tool Calling!
+                return None
 
             # 7a. Check if target is a web URL, common website, or domain
             target_key = cleaned_target.lower().strip()
@@ -2282,7 +2292,7 @@ class IntentDispatcher:
                             if launch_res.get("success")
                             else f"I could not open {target_app.name}, sir."
                         )
-                        return {"handled": True, "action": "launch_app", "result": launch_res, "speech_response": speech}
+                        return {"handled": True, "action": "launch_app", "success": bool(launch_res.get("success")), "result": launch_res, "speech_response": speech}
 
             found_apps = app_registry.find_app(lookup_target)
             if found_apps:
@@ -2302,6 +2312,7 @@ class IntentDispatcher:
                     return {
                         "handled": True,
                         "action": "launch_app",
+                        "success": bool(launch_res.get("success")),
                         "result": launch_res,
                         "speech_response": speech
                     }
@@ -2312,7 +2323,12 @@ class IntentDispatcher:
                         "error": launch_res.get("error", "Window failed to appear"),
                         "speech_response": f"I attempted to launch {target_app.name}, but the application window failed to open within the timeout period, sir."
                     }
-            elif len(lookup_target) >= 2 and not any(w in lookup_target.lower() for w in ["window", "screen", "telemetry", "menu"]):
+            elif (
+                len(lookup_target) >= 2
+                and len(lookup_target.split()) <= 2
+                and lookup_target.lower().strip() not in {"my", "the", "a", "an", "this", "that", "it", "something", "internet", "web"}
+                and not any(w in lookup_target.lower() for w in ["window", "screen", "telemetry", "menu", "browser", "browse"])
+            ):
                 # Only fall through to browser if the target is NOT a known messaging/desktop app
                 # and the user did NOT explicitly ask for a desktop application
                 _requested_desktop_app = bool(re.search(r"\b(?:app|application|desktop|software|program)\b", raw_target.lower()))
@@ -2417,26 +2433,31 @@ class IntentDispatcher:
                 r"\b(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|what\s+time\s+is\s+it|current\s+time|time\s+now|tell\s+me\s+the\s+time)\b",
                 tl, re.IGNORECASE
             ))
-            if is_time_query:
-                tz_loc = time_m.group(1).strip() if time_m and time_m.group(1) else None
-                res = _ws.get_current_time(tz_loc)
-                return {"handled": True, "action": "current_time", **res}
-
-            # Weather intent: "what is the weather in Hyderabad", "weather in my village", "temperature in Chennai"
             weather_m = re.search(
                 r"\b(?:weather|temperature|forecast|climate|how\s+(?:hot|cold|warm))\b.*?\b(?:in|at|for|of)\b\s+(.+)",
                 tl, re.IGNORECASE
             )
+            has_weather_cue = bool(weather_m or re.search(r"\b(?:weather|temperature|forecast)\b", tl, re.IGNORECASE))
+
+            # Compound query (e.g. "weather in Hyderabad and current time?") -> delegate to Semantic Multi-Tool Router!
+            if is_time_query and has_weather_cue:
+                return None
+
+            if is_time_query:
+                tz_loc = time_m.group(1).strip(" ?!.,;:'\"") if time_m and time_m.group(1) else None
+                res = _ws.get_current_time(tz_loc)
+                return {"handled": True, "action": "current_time", **res}
+
+            # Weather intent: "what is the weather in Hyderabad?", "weather in my village", "temperature in Chennai"
             if weather_m:
-                city = weather_m.group(1).strip()
-                # Clean trailing noise words
-                city = re.sub(r"\b(?:today|now|currently|please|sir|jarvis)\b", "", city, flags=re.IGNORECASE).strip()
-                if len(city) >= 2:
+                city = weather_m.group(1).strip(" ?!.,;:'\"")
+                city = re.sub(r"\b(?:today|now|currently|please|sir|jarvis)\b", "", city, flags=re.IGNORECASE).strip(" ?!.,;:'\"")
+                if len(city) >= 2 and not re.search(r"\b(?:and|also|plus)\b", city, re.IGNORECASE):
                     res = _ws.get_weather(city)
                     return {"handled": True, "action": "weather", **res}
 
             # Also match bare "weather" without preposition — default to configured city
-            if re.search(r"^(?:weather|temperature|forecast)$", tl.strip(), re.IGNORECASE):
+            if re.search(r"^(?:weather|temperature|forecast)$", tl.strip(" ?!.,;:'\""), re.IGNORECASE):
                 res = _ws.get_weather(settings.DEFAULT_WEATHER_CITY)
                 return {"handled": True, "action": "weather", **res}
 
@@ -2656,15 +2677,16 @@ class IntentDispatcher:
         text: str,
         history: Optional[List[Dict[str, str]]] = None,
         camera_frame_b64: Optional[str] = None,
+        doc_ids: Optional[List[str]] = None,
+        abort_check: Any = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Tier-2 Iron Man Native Function/Tool Calling Router.
-        Translates natural, casual, or imperfect English directives into strictly
-        verified Python/Windows/WhatsApp/Notepad/Gmail/Brightness/Vision tool calls
-        using Gemini `types.Tool` primary with Groq OpenAI tool-calling failover.
-        Returns execution result or None if query is purely conversational.
+        Universal Semantic Intent & Multi-Tool Dispatcher (Phase 12).
+        Translates natural paraphrases, Telugu, mixed Telugu-English (Tenglish),
+        compound queries, and document requests into schema-validated Python tools
+        without relying on brittle keyword gates.
         """
-        # Enforce Emergency Stop BEFORE Tier-2 LLM Tool Calling
+        # Enforce Emergency Stop BEFORE LLM Tool Calling
         if security_gateway.is_emergency_stopped():
             audit_logger.log_event(
                 SecurityEventType.TOOL_BLOCKED,
@@ -2682,41 +2704,17 @@ class IntentDispatcher:
                 "speech_response": "Blocked: Emergency Stop is active. Reset Emergency Stop to resume, sir.",
             }
 
-        action_cues = [
-            "open", "launch", "start", "run", "play", "listen", "send", "message",
-            "type", "text", "tell", "calculate", "close", "exit", "quit", "minimize",
-            "maximize", "screenshot", "search", "youtube", "whatsapp", "calculator",
-            "chrome", "account", "profile", "brightness", "bright", "brighten", "dim",
-            "dark", "display", "screen", "notepad", "line", "cursor", "clear", "remove",
-            "delete", "erase", "wipe", "save", "call", "video", "voice", "ring",
-            "email", "mail", "gmail", "inbox", "unread", "read", "see", "look",
-            "camera", "webcam", "holding", "desktop", "weather", "temperature", "time",
-            "date", "pause", "resume", "next", "previous", "stop", "volume", "mute",
-            "find", "locate", "file", "folder", "remember", "memory", "note", "write",
-            "code", "tab", "window", "app", "website", "switch", "change", "set",
-            "adjust", "increase", "decrease", "lower", "raise", "turn", "make", "hop",
-            "drop", "go", "check", "who", "skip", "ad", "add", "ads", "advertisement",
-            "lock", "workstation", "mcp", "skill", "tool", "use", "invoke", "compute",
-        ]
-        tl = (text or "").lower()
-        has_dynamic_mcp = False
-        try:
-            from ..phase7.mcp_registry import mcp_registry
-            has_dynamic_mcp = len(mcp_registry.select_relevant_tools(text, max_tools=3)) > 0 and len(tl) >= 8
-        except Exception:
-            has_dynamic_mcp = False
-        if not has_dynamic_mcp and not any(cue in tl for cue in action_cues):
-            return None
-
         try:
             from .jarvis_tools import dispatch_via_llm_tools
             return await dispatch_via_llm_tools(
                 text,
                 history=history,
                 camera_frame_b64=camera_frame_b64,
+                doc_ids=doc_ids,
+                abort_check=abort_check,
             )
         except Exception as e:
-            logger.warning(f"Tier-2 Iron Man tool dispatch failed: {e}")
+            logger.warning(f"Universal semantic tool dispatch failed: {e}")
             return None
 
 intent_dispatcher = IntentDispatcher()

@@ -1,5 +1,5 @@
-import { useMemo } from 'react'
-import { Canvas, useFrame } from '@react-three/fiber'
+import { useEffect, useMemo } from 'react'
+import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import {
   EffectComposer,
   Bloom,
@@ -134,12 +134,10 @@ function Rig() {
 
   useFrame((state, dt) => {
     // Read imperatively rather than subscribing — see the note on Drive.
-    const { phase, level, ui } = useStore.getState()
+    const { phase, level, ui, identity } = useStore.getState()
 
-    // accentFor owns the accent -> palette -> phase resolution order. The scene
-    // asking the store for the answer rather than working it out again is what
-    // keeps the orb and the HUD from ever disagreeing about the colour.
-    const accent = accentFor(phase, ui)
+    // accentFor owns the identity -> accent -> palette -> phase resolution order.
+    const accent = accentFor(phase, ui, identity)
     drive.color.lerp(aim(target, accent), Math.min(1, dt * 2.5))
 
     const r = ui.reactor
@@ -193,14 +191,53 @@ function Rig() {
   )
 }
 
+function AdaptiveFramePacer() {
+  const invalidate = useThree((s) => s.invalidate)
+  const phase = useStore((s) => s.phase)
+
+  useEffect(() => {
+    let raf = 0
+    let stopped = false
+    let lastDraw = 0
+
+    const targetIntervalMs = () => {
+      if (typeof document !== 'undefined' && document.hidden) return 0
+      if (LOW_POWER_MODE) return 1000 / 24
+      if (phase === 'offline' || phase === 'dormant') return 1000 / 26
+      return 1000 / 50
+    }
+
+    const tick = (now: number) => {
+      if (stopped) return
+      const interval = targetIntervalMs()
+      if (interval > 0 && now - lastDraw >= interval - 2) {
+        lastDraw = now
+        invalidate()
+      }
+      raf = requestAnimationFrame(tick)
+    }
+
+    invalidate()
+    raf = requestAnimationFrame(tick)
+    return () => {
+      stopped = true
+      cancelAnimationFrame(raf)
+    }
+  }, [invalidate, phase])
+
+  return null
+}
+
 export function Scene() {
   return (
     <Canvas
       className="scene"
+      frameloop="demand"
       camera={{ position: [0, 0, 6.2], fov: 45 }}
       gl={{ antialias: true, alpha: true, powerPreference: 'high-performance' }}
-      dpr={LOW_POWER_MODE ? 1 : [1, 1.5]}
+      dpr={LOW_POWER_MODE ? 1 : [1, 1.25]}
     >
+      <AdaptiveFramePacer />
       <Rig />
       {/*
         multisampling={0} on purpose. The default is 8, which allocates a

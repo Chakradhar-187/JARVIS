@@ -415,9 +415,14 @@ for line in sys.stdin:
             self.assertEqual(gm.status_code, 200)
             self.assertIn("configured", gm.json())
 
-            rem = assistant_service.create_reminder("_p8_e2e_rem", due_timestamp=1.0)
-            self.assertEqual(asyncio.run(reminder_scheduler.check_once()), 1)
-            assistant_service.delete_reminder(rem["reminder_id"])
+            with reminder_scheduler.pause_polling():
+                rem = assistant_service.create_reminder("_p8_e2e_rem", due_timestamp=1.0)
+                try:
+                    self.assertEqual(asyncio.run(reminder_scheduler.check_once(force=True)), 1)
+                    # Second check must return 0 (no duplicate reminder delivery)
+                    self.assertEqual(asyncio.run(reminder_scheduler.check_once(force=True)), 0)
+                finally:
+                    assistant_service.delete_reminder(rem["reminder_id"])
 
             doc = ws_dir / "summary_test.txt"
             doc.write_text("JARVIS Phase 8 uses AppContainer isolation and FTS5 hybrid search.", encoding="utf-8")

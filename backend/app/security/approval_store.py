@@ -518,10 +518,18 @@ class ApprovalStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                if getattr(self, "_conn", None) is not None:
+                    self._conn.close()
+                    self._conn = None
+            except Exception:
+                pass
 
+
+import atexit as _atexit
 
 approval_store = ApprovalStore()
+_atexit.register(approval_store.close)
 
 __all__ = [
     "ApprovalStore",

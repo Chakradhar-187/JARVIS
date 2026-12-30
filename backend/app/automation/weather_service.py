@@ -41,60 +41,71 @@ WMO_CODES: Dict[int, str] = {
 
 class WeatherService:
 
+    _geo_cache: Dict[str, Dict[str, Any]] = {}
+
     def _geocode(self, location: str) -> Optional[Dict[str, Any]]:
-        """Geocodes a city/village name to lat/lon using Open-Meteo geocoding API."""
-        try:
-            import urllib.request
-            import json
-            import urllib.parse
-            encoded = urllib.parse.quote(location)
-            url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=1&language=en&format=json"
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                data = json.loads(resp.read().decode())
-            results = data.get("results")
-            if not results:
-                return None
-            r = results[0]
-            return {
-                "name": r.get("name", location),
-                "country": r.get("country", ""),
-                "admin1": r.get("admin1", ""),
-                "latitude": r["latitude"],
-                "longitude": r["longitude"],
-                "timezone": r.get("timezone", "auto"),
-            }
-        except Exception as e:
-            logger.error(f"Geocoding failed for '{location}': {e}")
-            return None
+        """Geocodes a city/village name to lat/lon using Open-Meteo geocoding API (cached with retry)."""
+        key = (location or "").strip().lower()
+        if key in self._geo_cache:
+            return self._geo_cache[key]
+        import urllib.request
+        import json
+        import urllib.parse
+
+        encoded = urllib.parse.quote(location)
+        url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=1&language=en&format=json"
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    data = json.loads(resp.read().decode())
+                results = data.get("results")
+                if not results:
+                    return None
+                r = results[0]
+                out = {
+                    "name": r.get("name", location),
+                    "country": r.get("country", ""),
+                    "admin1": r.get("admin1", ""),
+                    "latitude": r["latitude"],
+                    "longitude": r["longitude"],
+                    "timezone": r.get("timezone", "auto"),
+                }
+                self._geo_cache[key] = out
+                return out
+            except Exception as e:
+                logger.error(f"Geocoding attempt {attempt + 1} failed for '{location}': {e}")
+        return None
 
     def _fetch_weather(self, lat: float, lon: float, timezone: str = "auto") -> Optional[Dict[str, Any]]:
-        """Fetches live current weather from Open-Meteo API."""
-        try:
-            import urllib.request
-            import json
-            import urllib.parse
-            tz_q = urllib.parse.quote(timezone or "auto")
-            url = (
-                f"https://api.open-meteo.com/v1/forecast"
-                f"?latitude={lat}&longitude={lon}"
-                f"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
-                f"&timezone={tz_q}"
-                f"&forecast_days=1"
-            )
-            with urllib.request.urlopen(url, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-            cur = data.get("current", {})
-            return {
-                "temperature": cur.get("temperature_2m"),
-                "windspeed": cur.get("wind_speed_10m"),
-                "weathercode": cur.get("weather_code", 0),
-                "is_day": cur.get("is_day", 1),
-                "humidity": cur.get("relative_humidity_2m"),
-                "feels_like": cur.get("apparent_temperature"),
-            }
-        except Exception as e:
-            logger.error(f"Weather fetch failed: {e}")
-            return None
+        """Fetches live current weather from Open-Meteo API with transient retry."""
+        import urllib.request
+        import json
+        import urllib.parse
+
+        tz_q = urllib.parse.quote(timezone or "auto")
+        url = (
+            f"https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat}&longitude={lon}"
+            f"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
+            f"&timezone={tz_q}"
+            f"&forecast_days=1"
+        )
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(url, timeout=12) as resp:
+                    data = json.loads(resp.read().decode())
+                cur = data.get("current", {})
+                return {
+                    "temperature": cur.get("temperature_2m"),
+                    "windspeed": cur.get("wind_speed_10m"),
+                    "weathercode": cur.get("weather_code", 0),
+                    "is_day": cur.get("is_day", 1),
+                    "humidity": cur.get("relative_humidity_2m"),
+                    "feels_like": cur.get("apparent_temperature"),
+                }
+            except Exception as e:
+                logger.error(f"Weather fetch attempt {attempt + 1} failed: {e}")
+        return None
 
     def get_weather(self, location: str) -> Dict[str, Any]:
         """Returns live weather info for a given city/village."""

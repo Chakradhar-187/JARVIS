@@ -7,7 +7,7 @@
  */
 
 import { TTS_ENGINE } from '../config'
-import { fishAudioServiceInstance } from '../services/audioService'
+import { fishAudioServiceInstance, type TtsFetchResult, type TtsOptions } from '../services/audioService'
 
 export type Speaker = {
   push: (delta: string) => void
@@ -128,22 +128,37 @@ export function cycleVoice(): string {
   return next.name
 }
 
-export function createSpeaker(): Speaker {
+export function createSpeaker(opts?: TtsOptions): Speaker {
   let cancelled = false
   let buffer = ''
-  const queue: { text: string; urgent: boolean; prefetch?: Promise<ArrayBuffer | null> }[] = []
+  let flushTimer: ReturnType<typeof setTimeout> | null = null
+  const queue: { text: string; urgent: boolean; prefetch?: Promise<TtsFetchResult> }[] = []
   let pumping = false
   let outLevel = 0
   let currentUtterance: SpeechSynthesisUtterance | null = null
   const drained: (() => void)[] = []
+  let firstAudioSignalled = false
+  const signalFirstAudio = () => {
+    if (!firstAudioSignalled) {
+      firstAudioSignalled = true
+      opts?.onFirstAudio?.()
+    }
+  }
+
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+  }
 
   const settleDrained = () => {
     while (drained.length) drained.shift()?.()
   }
 
-  const startPrefetch = (text: string): Promise<ArrayBuffer | null> | undefined => {
+  const startPrefetch = (text: string): Promise<TtsFetchResult> | undefined => {
     if (TTS_ENGINE !== 'fish-audio') return undefined
-    return fishAudioServiceInstance.fetchAudioArrayBuffer(text).catch(() => null)
+    return fishAudioServiceInstance.fetchAudioResult(text, opts)
   }
 
   const enqueue = (text: string, urgent = false) => {
@@ -168,7 +183,7 @@ export function createSpeaker(): Speaker {
     if (!queue.length) settleDrained()
   }
 
-  const speakItem = (item: { text: string; urgent: boolean; prefetch?: Promise<ArrayBuffer | null> }) =>
+  const speakItem = (item: { text: string; urgent: boolean; prefetch?: Promise<TtsFetchResult> }) =>
     new Promise<void>((resolve) => {
       if (cancelled) {
         resolve()
@@ -180,22 +195,24 @@ export function createSpeaker(): Speaker {
       diag.lastText = item.text
 
       if (TTS_ENGINE === 'fish-audio') {
-        const playPrefetchedOrSpeak = async () => {
-          const prefetched = item.prefetch ? await item.prefetch : null
+        const playSingleShot = async () => {
+          const fetched = item.prefetch ? await item.prefetch : await fishAudioServiceInstance.fetchAudioResult(item.text, opts)
           if (cancelled) return
-          if (prefetched) {
-            await fishAudioServiceInstance.playArrayBuffer(prefetched, undefined, () => {})
+          if (fetched.buffer) {
+            await fishAudioServiceInstance.playArrayBuffer(fetched.buffer, signalFirstAudio, () => {}, true)
           } else {
-            await fishAudioServiceInstance.speak(item.text)
+            // Honest single fallback: never retry a failed prefetch twice, never stay silent!
+            console.warn(`[tts] backend TTS unavailable (${fetched.error ?? fetched.status}); using English fallback.`)
+            await fishAudioServiceInstance.speakBrowserFallback(item.text, signalFirstAudio, () => {})
           }
         }
-        playPrefetchedOrSpeak()
+        playSingleShot()
           .then(() => {
             if (speaking === item.text) setSpeaking('')
             resolve()
           })
           .catch((err) => {
-            console.warn('[tts] fish audio playback issue, resolving:', err)
+            console.warn('[tts] audio playback issue, resolving:', err)
             if (speaking === item.text) setSpeaking('')
             resolve()
           })
@@ -240,6 +257,7 @@ export function createSpeaker(): Speaker {
       u.onstart = () => {
         diag.started++
         diag.lastError = ''
+        signalFirstAudio()
       }
       u.onend = finish
       u.onerror = (e) => {
@@ -282,8 +300,23 @@ export function createSpeaker(): Speaker {
           buffer = buffer.slice(cut)
         }
       }
+
+      // If stream ended a complete sentence without trailing whitespace yet, flush quickly (140ms)
+      clearFlushTimer()
+      const trimmedEnd = buffer.trimEnd()
+      if (/[.!?]["'')\]”’]?$/.test(trimmedEnd) && trimmedEnd.length >= 6 && !ABBREVIATION.test(trimmedEnd)) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null
+          if (!cancelled && buffer.trim()) {
+            const chunk = buffer
+            buffer = ''
+            enqueue(chunk)
+          }
+        }, 140)
+      }
     },
     async end() {
+      clearFlushTimer()
       if (buffer.trim()) {
         enqueue(buffer)
         buffer = ''
@@ -295,6 +328,7 @@ export function createSpeaker(): Speaker {
     cancel() {
       if (cancelled) return
       cancelled = true
+      clearFlushTimer()
       buffer = ''
       queue.length = 0
       setSpeaking('')

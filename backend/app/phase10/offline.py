@@ -202,38 +202,35 @@ class OfflineIntelligenceManager:
                 continue
         return unloaded
 
-    # ── Cached Faster-Whisper Offline STT ───────────────────────────────
-    def _select_whisper_model(self) -> Optional[str]:
+    # ── Cached Faster-Whisper Offline STT (Phase 22: English-Only Optimized) ──
+    def _select_whisper_model(self, language: str = "en") -> Optional[str]:
         cached = _discover_cached_whisper_models()
         if not cached:
             return None
-        free_gb = psutil.virtual_memory().available / (1024 ** 3)
-        if free_gb >= _MIN_SMALL_WHISPER_RAM_GB and "small" in cached:
-            return "small"
         for pref in ("tiny.en", "tiny", "base.en", "base", "small"):
             if pref in cached:
                 return pref
         return cached[0]
 
-    def _get_or_load_whisper(self) -> Any:
+    def _get_or_load_whisper(self, language: str = "en") -> Any:
         with self._lock:
             free_gb = psutil.virtual_memory().available / (1024 ** 3)
             if self._whisper_model is not None:
                 self._whisper_last_used = time.time()
                 return self._whisper_model
-            if free_gb < 1.4:
-                try:
-                    from ..phase11.local_llm import local_llm_engine
+            # Strictly mutual exclusion on 7.63 GB RAM: always evict Qwen before loading Whisper
+            try:
+                from ..phase11.local_llm import local_llm_engine
 
-                    if local_llm_engine.unload_model():
-                        free_gb = psutil.virtual_memory().available / (1024 ** 3)
-                except Exception:
-                    pass
+                if local_llm_engine.unload_model():
+                    free_gb = psutil.virtual_memory().available / (1024 ** 3)
+            except Exception:
+                pass
             if free_gb < _MIN_WHISPER_FREE_RAM_GB:
                 raise RuntimeError(
                     f"Insufficient free RAM ({free_gb:.2f} GB) to load local Whisper safely."
                 )
-            model_name = self._select_whisper_model()
+            model_name = self._select_whisper_model(language="en")
             if not model_name:
                 raise RuntimeError("No locally cached faster-whisper models found.")
             from faster_whisper import WhisperModel
@@ -294,10 +291,12 @@ class OfflineIntelligenceManager:
                 pcm = np.interp(idx, np.arange(len(pcm)), pcm).astype(np.float32)
             return pcm
 
-    def transcribe_offline_sync(self, audio_bytes: bytes, mime_type: str = "audio/webm") -> Dict[str, Any]:
+    def transcribe_offline_sync(
+        self, audio_bytes: bytes, mime_type: str = "audio/webm", language: str = "en"
+    ) -> Dict[str, Any]:
         if not audio_bytes:
             return {"text": "", "language": "en", "provider": "faster_whisper_offline"}
-        model = self._get_or_load_whisper()
+        model = self._get_or_load_whisper(language="en")
         audio_f32 = self._decode_audio_to_float32_16k(audio_bytes)
         if len(audio_f32) < 800:
             return {"text": "", "language": "en", "provider": f"faster_whisper:{self._whisper_model_name}"}
@@ -418,9 +417,9 @@ class OfflineIntelligenceManager:
             mem_hits = memory_rag.memory.search(q, limit=3)
             for m in mem_hits:
                 snippets.append(f"Memory [{m.get('key')}]: {m.get('value')}")
-            doc_hits = memory_rag.rag.search(q, limit=2)
+            doc_hits = memory_rag.knowledge.search(q, limit=2)
             for d in doc_hits:
-                snippets.append(f"Document ({d.get('title')}): {str(d.get('snippet') or '')[:220]}")
+                snippets.append(f"Document ({d.get('citation') or d.get('name')}): {str(d.get('content') or '')[:220]}")
         except Exception:
             pass
 

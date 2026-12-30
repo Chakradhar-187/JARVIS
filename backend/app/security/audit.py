@@ -305,9 +305,17 @@ class AuditLogger:
 
     @_db_locked
     def close(self) -> None:
-        self._conn.close()
+        try:
+            if getattr(self, "_conn", None) is not None:
+                self._conn.close()
+                self._conn = None
+        except Exception:
+            pass
 
+
+import atexit as _atexit
 
 audit_logger = AuditLogger()
+_atexit.register(audit_logger.close)
 
 __all__ = ["AuditLogger", "audit_logger"]

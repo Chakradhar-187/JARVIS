@@ -35,10 +35,13 @@ export class SocketClient implements WebSocketService {
           clearTimeout(this.reconnectTimer)
           this.reconnectTimer = null
         }
-        this.emit('connection', { status: 'connected' })
+        // Emit transport-open separately so authenticated REST calls wait for the server's
+        // `connection` message containing `control_token` (prevents startup HTTP 403 races).
+        this.emit('socket_state', { open: true })
       }
 
       this.ws.onclose = () => {
+        this.emit('socket_state', { open: false })
         this.emit('connection', { status: 'disconnected' })
         this.ws = null
         // Auto-reconnect quietly if not manually disconnected

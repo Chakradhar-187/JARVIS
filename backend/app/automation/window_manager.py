@@ -294,48 +294,55 @@ class WindowManager:
             return {"success": False, "error": f"No window found matching '{query_or_hwnd}'"}
 
         try:
-            # 1. Simulate Alt key tap to grant Windows SetForegroundWindow permission
-            user32.keybd_event(0x12, 0, 0, 0)  # ALT down
-            user32.keybd_event(0x12, 0, 2, 0)  # ALT up
+            # 0. Early-return if already foreground (avoids unnecessary Alt menu highlight!)
+            if user32.GetForegroundWindow() == hwnd:
+                active = next((w for w in self.list_windows() if w.hwnd == hwnd), None)
+                return {
+                    "success": True,
+                    "hwnd": hwnd,
+                    "verified_foreground": True,
+                    "title": active.title if active else str(hwnd),
+                    "message": f"Window '{active.title if active else hwnd}' is already focused and active.",
+                }
 
-            # 2. Restore window if minimized
+            # 1. Restore window if minimized
             user32.ShowWindow(hwnd, SW_RESTORE)
-
-            # 3. Attach thread input
-            cur_thread = kernel32.GetCurrentThreadId()
-            fg_hwnd = user32.GetForegroundWindow()
-            fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-
-            if cur_thread != fg_thread and fg_thread != 0:
-                user32.AttachThreadInput(cur_thread, fg_thread, True)
-
-            # 4. Bring window to topmost briefly then normal to force front display
-            HWND_TOPMOST = -1
-            HWND_NOTOPMOST = -2
-            SWP_NOSIZE = 0x0001
-            SWP_NOMOVE = 0x0002
-            SWP_SHOWWINDOW = 0x0040
-
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-
             user32.SetForegroundWindow(hwnd)
             user32.BringWindowToTop(hwnd)
 
-            if cur_thread != fg_thread and fg_thread != 0:
-                user32.AttachThreadInput(cur_thread, fg_thread, False)
+            # 2. Only escalate to Alt-tap + AttachThreadInput when Windows blocked SetForegroundWindow
+            if user32.GetForegroundWindow() != hwnd:
+                user32.keybd_event(0x12, 0, 0, 0)  # ALT down
+                user32.keybd_event(0x12, 0, 2, 0)  # ALT up
 
-            active = None
-            for w in self.list_windows():
-                if w.hwnd == hwnd:
-                    active = w
-                    break
+                cur_thread = kernel32.GetCurrentThreadId()
+                fg_hwnd = user32.GetForegroundWindow()
+                fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
 
+                if cur_thread != fg_thread and fg_thread != 0:
+                    user32.AttachThreadInput(cur_thread, fg_thread, True)
+
+                HWND_TOPMOST = -1
+                HWND_NOTOPMOST = -2
+                SWP_NOSIZE = 0x0001
+                SWP_NOMOVE = 0x0002
+                SWP_SHOWWINDOW = 0x0040
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetForegroundWindow(hwnd)
+                user32.BringWindowToTop(hwnd)
+
+                if cur_thread != fg_thread and fg_thread != 0:
+                    user32.AttachThreadInput(cur_thread, fg_thread, False)
+
+            verified_fg = (user32.GetForegroundWindow() == hwnd)
+            active = next((w for w in self.list_windows() if w.hwnd == hwnd), None)
             return {
                 "success": True,
                 "hwnd": hwnd,
+                "verified_foreground": verified_fg,
                 "title": active.title if active else str(hwnd),
-                "message": f"Window '{active.title if active else hwnd}' is now focused and active."
+                "message": f"Window '{active.title if active else hwnd}' {'is now focused and active' if verified_fg else 'was restored and requested to focus'}.",
             }
         except Exception as e:
             return {"success": False, "error": f"Failed to focus window: {str(e)}"}

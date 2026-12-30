@@ -11,6 +11,8 @@ export type VoiceMode = 'wake' | 'command' | 'guard' | 'deaf'
 
 export type VoiceHandlers = {
   mode: () => VoiceMode
+  lang?: () => string
+  identity?: () => 'jarvis' | 'ultron'
   onWake: (trailing: string) => void
   onSpeechStart: () => void
   onPartial: (text: string) => void
@@ -22,14 +24,35 @@ export type Voice = {
   stop: () => void
   pause: () => void
   resume: () => void
+  setLang: (lang: string) => void
   live: () => boolean
 }
 
-const WAKE =
+const WAKE_JARVIS =
   /\b(?:hey|hi|ok|okay|yo)?\s*(?:jarvis|jarvys|jervis|jarvis's|travis|jarviss|java's|jarv)\b(?!'s)/i
 
-function afterWake(text: string): string {
-  const m = WAKE.exec(text)
+const WAKE_ULTRON =
+  /\b(?:hey|hi|ok|okay|yo)?\s*(?:ultron|altron|ultra\s*on|ultran|oltron)\b(?!'s)/i
+
+function activeWake(identity?: () => 'jarvis' | 'ultron'): RegExp {
+  return identity?.() === 'ultron' ? WAKE_ULTRON : WAKE_JARVIS
+}
+
+const TARGET_MEDIA_EXCLUSIONS =
+  /\b(?:youtube|song|music|video|track|audio|spotify|vlc|netflix|movie|chrome|browser|whatsapp|notepad|app|server|reminder|alarm|timer|task|file|tab|window|email|camera|screen)\b/i
+
+const INTERRUPT_PHRASE =
+  /^(?:hey\s+|ok\s+|okay\s+)?(?:jarvis[,\s]+|ultron[,\s]+)?(?:stop|stop\s+it|stop\s+talking|stop\s+speaking|enough|hold\s+on|wait|wait\s+a\s+sec(?:ond)?|cancel|cancel\s+that|abort|never\s*mind|be\s+quiet|quiet|silence|shut\s+up)[\s.!?,]*$/i
+
+export function detectClientInterruption(text: string): boolean {
+  const raw = (text || '').trim()
+  if (!raw || raw.length > 80) return false
+  if (TARGET_MEDIA_EXCLUSIONS.test(raw)) return false
+  return INTERRUPT_PHRASE.test(raw)
+}
+
+function afterWake(text: string, wakeRe: RegExp): string {
+  const m = wakeRe.exec(text)
   if (!m) return ''
   return text.slice(m.index + m[0].length).replace(/^[\s,.:;!?-]+/, '').trim()
 }
@@ -63,6 +86,7 @@ export async function startVoice(handlers: VoiceHandlers): Promise<Voice> {
       stop: () => {},
       pause: () => {},
       resume: () => {},
+      setLang: () => {},
       live: () => false,
     }
   }
@@ -88,12 +112,22 @@ export async function startVoice(handlers: VoiceHandlers): Promise<Voice> {
     handlers.onWake(trailing)
   }
 
+  const resolveRecLang = () => {
+    const raw = handlers.lang ? handlers.lang() : 'en-IN'
+    if (raw === 'en-US') return 'en-US'
+    // English-only assistant (Phase 22): default to Indian English acoustic recognition
+    return 'en-IN'
+  }
+
+  let currentLang = resolveRecLang()
+
   const createRecognizer = () => {
     if (!active || paused) return
     const rec = new SpeechRecognition()
     rec.continuous = true
     rec.interimResults = true
-    rec.lang = 'en-US'
+    currentLang = resolveRecLang()
+    rec.lang = currentLang
 
     rec.onstart = () => {
       diag.running = true
@@ -153,12 +187,13 @@ export async function startVoice(handlers: VoiceHandlers): Promise<Voice> {
       }
 
       if (mode === 'wake') {
-        if (WAKE.test(heard)) {
-          const trailing = afterWake(heard)
+        const wakeRe = activeWake(handlers.identity)
+        if (wakeRe.test(heard)) {
+          const trailing = afterWake(heard, wakeRe)
           if (final) {
             flushWake(trailing)
           } else {
-            // Wait briefly for trailing command after "Hey Jarvis ..." before greeting
+            // Wait briefly for trailing command after wake word before greeting
             pendingWakeTrailing = trailing
             if (wakeTimer) clearTimeout(wakeTimer)
             wakeTimer = setTimeout(() => {
@@ -183,9 +218,12 @@ export async function startVoice(handlers: VoiceHandlers): Promise<Voice> {
           handlers.onUtterance(final)
         }
       } else if (mode === 'guard') {
-        // In guard mode (thinking/tooling), only interrupt on FINAL real user utterances,
-        // never on brief interim noise or Bluetooth profile clicks.
-        if (final && final.trim().length > 2) {
+        // Phase 13/22 barge-in: interrupt immediately on clear English stop phrases
+        // even in interim transcripts; ignore generic noise/clicks unless FINAL and > 2 chars.
+        if (detectClientInterruption(heard)) {
+          handlers.onSpeechStart()
+          handlers.onUtterance(heard)
+        } else if (final && final.trim().length > 2) {
           handlers.onSpeechStart()
           handlers.onUtterance(final)
         }
@@ -238,6 +276,18 @@ export async function startVoice(handlers: VoiceHandlers): Promise<Voice> {
       paused = false
       if (active && !diag.running) {
         createRecognizer()
+      }
+    },
+    setLang(nextLang: string) {
+      const target = nextLang === 'en-US' ? 'en-US' : 'en-IN'
+      if (target === currentLang) return
+      currentLang = target
+      if (recognizer && active && !paused) {
+        try {
+          recognizer.abort()
+        } catch {
+          /* ignore */
+        }
       }
     },
     live() {

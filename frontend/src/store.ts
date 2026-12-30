@@ -365,11 +365,37 @@ export type Phase11State = {
   }
 }
 
+export type VoiceLangMode = 'en-IN' | 'en-US'
+export type AssistantIdentity = 'jarvis' | 'ultron'
+export type ExecutionModeType = 'autonomous' | 'guide' | 'preview'
+
+export type LatencyMetrics = {
+  sttMs?: number
+  ttftMs?: number
+  ttfaMs?: number
+  totalMs?: number
+  provider?: string
+  recordedAt?: number
+}
+
+export type AttachedDocItem = {
+  doc_id: string
+  filename: string
+  page_count: number
+  ocr_pages?: number
+  table_count?: number
+  redacted_categories?: string[]
+  injection_warnings?: string[]
+  active?: boolean
+}
+
 export type Turn = {
   id: string
   role: 'user' | 'jarvis'
   text: string
   tools?: string[]
+  source?: 'voice' | 'text'
+  at?: number
 }
 
 export type OrbitObject = {
@@ -476,9 +502,40 @@ type State = {
   phase9: Phase9State | null
   phase10: Phase10State | null
   phase11: Phase11State | null
+  voiceLang: VoiceLangMode
+  executionMode: ExecutionModeType
+  identity: AssistantIdentity
+  internetOnline: boolean
+  connectivityMode: 'auto' | 'online' | 'offline'
+  chatOpen: boolean
+  orbRunning: boolean
+  orbColor: 'blue' | 'red'
+  hudColor: 'blue' | 'red'
+  attachedDocs: AttachedDocItem[]
+  micStreaming: boolean
+  partialTranscript: string
+  speculativeBadge: string
+  btAudioWarning: string | null
+  latencyMetrics: LatencyMetrics | null
   ui: UiState
 
   setVoice: (v: string) => void
+  setVoiceLang: (lang: VoiceLangMode) => void
+  setExecutionMode: (mode: ExecutionModeType) => void
+  setIdentity: (identity: AssistantIdentity) => void
+  setInternetOnline: (online: boolean) => void
+  setConnectivityMode: (mode: 'auto' | 'online' | 'offline') => void
+  setChatOpen: (open: boolean) => void
+  setOrbRunning: (running: boolean) => void
+  setPhase16Colors: (orbColor: 'blue' | 'red', hudColor: 'blue' | 'red') => void
+  setAttachedDocs: (docs: AttachedDocItem[]) => void
+  addAttachedDoc: (doc: AttachedDocItem) => void
+  removeAttachedDoc: (docId: string) => void
+  setMicStreaming: (on: boolean) => void
+  setPartialTranscript: (text: string) => void
+  setSpeculativeBadge: (badge: string) => void
+  setBtAudioWarning: (warning: string | null) => void
+  setLatencyMetrics: (metrics: LatencyMetrics | null) => void
   setPendingProfiles: (p: ChromeProfileOption[] | null) => void
   setPendingApproval: (a: PendingApprovalItem | null) => void
   setEmergencyStopped: (active: boolean) => void
@@ -543,10 +600,88 @@ export const useStore = create<State>((set) => ({
   phase9: null,
   phase10: null,
   phase11: null,
+  voiceLang: (
+    typeof window !== 'undefined' && localStorage.getItem('jarvis.voiceLang') === 'en-US'
+      ? 'en-US'
+      : 'en-IN'
+  ) as VoiceLangMode,
+  executionMode: 'autonomous',
+  identity: (typeof window !== 'undefined' && localStorage.getItem('jarvis.identity') === 'ultron' ? 'ultron' : 'jarvis') as AssistantIdentity,
+  internetOnline: true,
+  connectivityMode: 'auto' as 'auto' | 'online' | 'offline',
+  chatOpen: typeof window !== 'undefined' ? window.innerWidth >= 1100 : true,
+  orbRunning: false,
+  orbColor: (typeof window !== 'undefined' && localStorage.getItem('jarvis.identity') === 'ultron' ? 'red' : 'blue') as 'blue' | 'red',
+  hudColor: (typeof window !== 'undefined' && localStorage.getItem('jarvis.identity') === 'ultron' ? 'red' : 'blue') as 'blue' | 'red',
+  attachedDocs: [],
+  micStreaming: false,
+  partialTranscript: '',
+  speculativeBadge: '',
+  btAudioWarning: null,
+  latencyMetrics: null,
   bootNote: '',
   ui: defaultUi(),
 
   setVoice: (voice) => set({ voice }),
+  setMicStreaming: (micStreaming) => set({ micStreaming }),
+  setPartialTranscript: (partialTranscript) => set({ partialTranscript }),
+  setSpeculativeBadge: (speculativeBadge) => set({ speculativeBadge }),
+  setBtAudioWarning: (btAudioWarning) => set({ btAudioWarning }),
+  setLatencyMetrics: (latencyMetrics) => set({ latencyMetrics }),
+  setVoiceLang: (voiceLang) => {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('jarvis.voiceLang', voiceLang)
+      } catch {
+        /* ignore */
+      }
+    }
+    set({ voiceLang })
+  },
+  setExecutionMode: (executionMode) => set({ executionMode }),
+  setIdentity: (identity) => {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('jarvis.identity', identity)
+      } catch {
+        /* ignore */
+      }
+    }
+    set((s) => ({
+      identity,
+      hudColor: identity === 'ultron' ? 'red' : 'blue',
+      orbColor: identity === 'ultron' || !s.internetOnline ? 'red' : 'blue',
+    }))
+  },
+  setInternetOnline: (internetOnline) =>
+    set((s) => ({
+      internetOnline,
+      // Internet loss NEVER switches identity to ULTRON; main HUD stays Blue for JARVIS
+      orbColor: s.identity === 'ultron' || !internetOnline ? 'red' : 'blue',
+      hudColor: s.identity === 'ultron' ? 'red' : 'blue',
+    })),
+  setConnectivityMode: (connectivityMode) =>
+    set((s) => {
+      const nextOnline = connectivityMode === 'offline' ? false : connectivityMode === 'online' ? true : s.internetOnline
+      return {
+        connectivityMode,
+        internetOnline: nextOnline,
+        orbColor: s.identity === 'ultron' || !nextOnline ? 'red' : 'blue',
+        hudColor: s.identity === 'ultron' ? 'red' : 'blue',
+      }
+    }),
+  setChatOpen: (chatOpen) => set({ chatOpen }),
+  setOrbRunning: (orbRunning) => set({ orbRunning }),
+  setPhase16Colors: (orbColor, hudColor) => set({ orbColor, hudColor }),
+  setAttachedDocs: (attachedDocs) => set({ attachedDocs }),
+  addAttachedDoc: (doc) =>
+    set((s) => ({
+      attachedDocs: [doc, ...s.attachedDocs.filter((d) => d.doc_id !== doc.doc_id)].slice(0, 6),
+    })),
+  removeAttachedDoc: (docId) =>
+    set((s) => ({
+      attachedDocs: s.attachedDocs.filter((d) => d.doc_id !== docId),
+    })),
   setPendingProfiles: (pendingProfiles) => set({ pendingProfiles }),
   setPendingApproval: (pendingApproval) => set({ pendingApproval }),
   setEmergencyStopped: (emergencyStopped) => set({ emergencyStopped }),
@@ -602,7 +737,8 @@ export const useStore = create<State>((set) => ({
   setActiveTool: (activeTool) => set({ activeTool }),
   setError: (error) => set({ error }),
   setConnected: (connected) => set({ connected }),
-  pushTurn: (turn) => set((s) => ({ turns: [...s.turns.slice(-40), turn] })),
+  pushTurn: (turn) =>
+    set((s) => ({ turns: [...s.turns.slice(-119), { ...turn, at: turn.at ?? Date.now() }] })),
   appendToLastTurn: (text) =>
     set((s) => {
       const turns = [...s.turns]
@@ -651,16 +787,29 @@ export const useStore = create<State>((set) => ({
 }))
 
 export const phaseColor: Record<Phase, string> = {
-  offline: '#0d4a4a',
-  boot: '#17b3b3',
-  dormant: '#12908f',
-  waking: '#5cf2ef',
-  listening: '#19d8d2',
-  thinking: '#f0a93c',
-  tooling: '#a97bff',
-  speaking: '#3ef2a8',
+  offline: '#0d3458',
+  boot: '#1e90ff',
+  dormant: '#1b82e6',
+  waking: '#60c8ff',
+  listening: '#22a7ff',
+  thinking: '#38bdf8',
+  tooling: '#60a5fa',
+  speaking: '#0ea5e9',
 }
 
-export function accentFor(phase: Phase, ui: UiState): string {
-  return ui.accent ?? ui.palette[phase] ?? phaseColor[phase]
+export const ultronPhaseColor: Record<Phase, string> = {
+  offline: '#4a0c0c',
+  boot: '#dc2626',
+  dormant: '#cc1f1f',
+  waking: '#ff5252',
+  listening: '#ef4444',
+  thinking: '#f87171',
+  tooling: '#b91c1c',
+  speaking: '#ff3b3b',
+}
+
+export function accentFor(phase: Phase, ui: UiState, identity: AssistantIdentity = 'jarvis'): string {
+  if (ui.accent) return ui.accent
+  if (identity === 'ultron') return ultronPhaseColor[phase]
+  return ui.palette[phase] ?? phaseColor[phase]
 }

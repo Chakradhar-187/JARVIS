@@ -153,8 +153,6 @@ class MathEngine:
                 return _eval_node(node.body)
             elif isinstance(node, ast.Constant):  # Python 3.8+ numbers
                 return node.value
-            elif isinstance(node, ast.Num):  # Python compat
-                return node.n
             elif isinstance(node, ast.BinOp):
                 op_type = type(node.op)
                 if op_type in SAFE_OPERATORS:

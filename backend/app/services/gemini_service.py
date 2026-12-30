@@ -14,7 +14,6 @@ logger = logging.getLogger("jarvis.gemini")
 GEMINI_FALLBACK_MODELS = [
     "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
 ]
 
@@ -191,14 +190,18 @@ class GeminiService:
             logger.error(f"Gemini error: {err_str}")
 
     def _build_contents(self, prompt: str, history: Optional[List[Dict[str, str]]] = None) -> List[types.Content]:
+        from ..security.redaction import redact_for_cloud
+
         contents: List[types.Content] = []
         if history:
             for msg in history:
                 role = "user" if msg.get("role") == "user" else "model"
-                text = msg.get("content", "").strip()
-                if text:
-                    contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
+                raw_text = msg.get("content", "").strip()
+                if raw_text:
+                    clean_hist, _ = redact_for_cloud(raw_text, mode="cloud_history")
+                    contents.append(types.Content(role=role, parts=[types.Part.from_text(text=clean_hist)]))
+        clean_prompt, _ = redact_for_cloud(prompt, mode="cloud_prompt")
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=clean_prompt)]))
         return contents
 
     async def generate_response(
@@ -211,9 +214,11 @@ class GeminiService:
                 raise RuntimeError(f"Gemini is in cooldown ({rem}s remaining): {self._cooldown_reason}")
             raise RuntimeError("Gemini API key is not configured or client failed to initialize.")
 
+        from ..phase16.identity import identity_manager
+
         contents = self._build_contents(prompt, history)
         config = types.GenerateContentConfig(
-            system_instruction=settings.JARVIS_SYSTEM_PROMPT,
+            system_instruction=identity_manager.get_system_prompt(offline=False),
             temperature=0.7,
             max_output_tokens=600,
         )
@@ -258,9 +263,11 @@ class GeminiService:
                 raise RuntimeError(f"Gemini is in cooldown ({rem}s remaining): {self._cooldown_reason}")
             raise RuntimeError("Gemini API key is not configured or client failed to initialize.")
 
+        from ..phase16.identity import identity_manager
+
         contents = self._build_contents(prompt, history)
         config = types.GenerateContentConfig(
-            system_instruction=settings.JARVIS_SYSTEM_PROMPT,
+            system_instruction=identity_manager.get_system_prompt(offline=False),
             temperature=0.7,
             max_output_tokens=600,
         )
@@ -357,8 +364,12 @@ class GeminiService:
                     logger.error("[VISION] Refusing completely blank/black image payload.")
                     return "The captured frame appears completely blank or dark, sir."
 
+            from ..security.redaction import redact_for_cloud, sanitize_window_title
+
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            win_ctx = f" Active OS foreground window: '{active_window_title}'." if active_window_title else ""
+            safe_title = sanitize_window_title(active_window_title or "")
+            clean_prompt, _ = redact_for_cloud(prompt, mode="vision_prompt")
+            win_ctx = f" Active OS foreground window: '{safe_title}'." if safe_title else ""
             grounded_prompt = (
                 f"[FRESH LIVE DESKTOP SCREENSHOT CAPTURED AT {ts}]{win_ctx}\n"
                 "CRITICAL ANTI-HALLUCINATION RULES:\n"
@@ -367,7 +378,7 @@ class GeminiService:
                 "3. If Notepad is visible: read and describe the actual code or text written inside Notepad.\n"
                 "4. If Terminal / PowerShell / Command Prompt is visible: describe the command or output running in the Terminal.\n"
                 "5. If the JARVIS glowing arc-reactor HUD interface itself is the main thing on screen: recognize it and say 'Sir, you are looking at my interface, I am running right here.' alongside any other brief status.\n\n"
-                f"User question: {prompt}"
+                f"User question: {clean_prompt}"
             )
             # Compress to JPEG (max 1280px wide, quality=75) to avoid 504 on large PNG frames
             try:
@@ -388,11 +399,13 @@ class GeminiService:
                 f"[VISION] Sending live image ({len(img_bytes)} bytes, mime={mime_type}, ts={ts}, win={active_window_title!r})"
             )
 
+            from ..phase16.identity import identity_manager
+
             img_part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
             text_part = types.Part.from_text(text=grounded_prompt)
             contents = [types.Content(role="user", parts=[img_part, text_part])]
             config = types.GenerateContentConfig(
-                system_instruction=settings.JARVIS_SYSTEM_PROMPT,
+                system_instruction=identity_manager.get_system_prompt(offline=False),
                 temperature=0.2,
                 max_output_tokens=600,
             )

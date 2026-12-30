@@ -22,7 +22,7 @@ export class BackendAiService implements AiService {
     this.name = provider === 'gemini' ? 'Google Gemini 3.5 Flash' : 'Groq LPU (Qwen 3.8 27B)'
   }
 
-  async ask(prompt: string, history: ChatMessage[] = [], handlers?: StreamHandlers, cameraFrameB64?: string | null): Promise<string> {
+  async ask(prompt: string, history: ChatMessage[] = [], handlers?: StreamHandlers, cameraFrameB64?: string | null, docIds?: string[]): Promise<string> {
     let fullText = ''
     await this.streamAsk(prompt, history, {
       onDelta: (chunk) => {
@@ -30,13 +30,14 @@ export class BackendAiService implements AiService {
         handlers?.onDelta?.(chunk)
       },
       onToolCall: handlers?.onToolCall,
+      onMetrics: handlers?.onMetrics,
       onComplete: handlers?.onComplete,
       onError: handlers?.onError,
-    }, cameraFrameB64)
+    }, cameraFrameB64, docIds)
     return fullText
   }
 
-  async streamAsk(prompt: string, history: ChatMessage[] = [], handlers: StreamHandlers, cameraFrameB64?: string | null): Promise<void> {
+  async streamAsk(prompt: string, history: ChatMessage[] = [], handlers: StreamHandlers, cameraFrameB64?: string | null, docIds?: string[]): Promise<void> {
     this.abortController = new AbortController()
     const signal = this.abortController.signal
 
@@ -57,6 +58,7 @@ export class BackendAiService implements AiService {
           history: formattedHistory,
           provider: this.provider,
           ...(cameraFrameB64 ? { camera_frame_b64: cameraFrameB64 } : {}),
+          ...(docIds && docIds.length > 0 ? { doc_ids: docIds } : {}),
         }),
         signal,
       })
@@ -86,6 +88,10 @@ export class BackendAiService implements AiService {
             const parsed = JSON.parse(payload)
             if (parsed && typeof parsed.delta === 'string') {
               return parsed.delta
+            }
+            if (parsed && parsed.meta && typeof parsed.meta === 'object') {
+              handlers.onMetrics?.(parsed.meta as { provider?: string; ttft_ms?: number; total_ms?: number })
+              return null
             }
           } catch {
             // fallback to raw payload

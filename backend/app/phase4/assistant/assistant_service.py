@@ -109,15 +109,29 @@ class AssistantService:
         with self._lock:
             now = time.time()
             conn = self._get_conn()
-            rows = conn.execute(
-                "SELECT * FROM reminders WHERE done=0 AND notified=0 AND due_timestamp IS NOT NULL AND due_timestamp<=?", (now,)
-            ).fetchall()
-            due = []
-            for row in rows:
-                conn.execute("UPDATE reminders SET notified=1 WHERE id=?", (row["id"],))
-                due.append(dict(row))
-            if due:
+            due: List[Dict[str, Any]] = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    "SELECT * FROM reminders WHERE done=0 AND notified=0 AND due_timestamp IS NOT NULL AND due_timestamp<=?",
+                    (now,),
+                ).fetchall()
+                for row in rows:
+                    cur = conn.execute(
+                        "UPDATE reminders SET notified=1 WHERE id=? AND notified=0",
+                        (row["id"],),
+                    )
+                    if cur.rowcount == 1:
+                        item = dict(row)
+                        item["notified"] = 1
+                        due.append(item)
                 conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
             return due
 
     def create_task(self, title: str, description: str = "", category: str = "general",
@@ -212,4 +226,17 @@ class AssistantService:
         return {"success": True, "tasks": tasks.get("tasks",[]), "reminders": reminders.get("reminders",[]), "speech_response": speech}
 
 
+    def close(self) -> None:
+        with self._lock:
+            try:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+            except Exception:
+                pass
+
+
+import atexit as _atexit
+
 assistant_service = AssistantService()
+_atexit.register(assistant_service.close)

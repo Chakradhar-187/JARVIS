@@ -16,6 +16,7 @@ export interface ChatMessage {
 export interface StreamHandlers {
   onDelta?: (chunk: string) => void
   onToolCall?: (toolName: string, args?: Record<string, unknown>) => void
+  onMetrics?: (meta: { provider?: string; ttft_ms?: number; total_ms?: number }) => void
   onComplete?: (fullText: string) => void
   onError?: (error: Error) => void
 }
@@ -23,8 +24,8 @@ export interface StreamHandlers {
 export interface AiService {
   readonly name: string
   readonly isConfigured: boolean
-  ask(prompt: string, history: ChatMessage[], handlers?: StreamHandlers, cameraFrameB64?: string | null): Promise<string>
-  streamAsk(prompt: string, history: ChatMessage[], handlers: StreamHandlers, cameraFrameB64?: string | null): Promise<void>
+  ask(prompt: string, history: ChatMessage[], handlers?: StreamHandlers, cameraFrameB64?: string | null, docIds?: string[]): Promise<string>
+  streamAsk(prompt: string, history: ChatMessage[], handlers: StreamHandlers, cameraFrameB64?: string | null, docIds?: string[]): Promise<void>
   interrupt(): void
 }
 

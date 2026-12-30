@@ -241,26 +241,18 @@ class ProactiveAssistant:
         if not text:
             return ""
         import base64
-        if fish_audio_service.is_available:
-            try:
-                loop = asyncio.new_event_loop()
-                try:
-                    audio_bytes = loop.run_until_complete(fish_audio_service.generate_speech(text))
-                finally:
-                    loop.close()
-                if audio_bytes:
-                    return base64.b64encode(audio_bytes).decode("utf-8")
-            except Exception as exc:
-                logger.debug("Proactive Fish Audio synthesis skipped: %s", exc)
-        # Secondary offline fallback: Windows SAPI5 WAV (only if Fish Audio unavailable/failed)
-        try:
-            from ..phase10.offline import offline_intelligence
+        from ..phase16.voice_engine import dual_voice_engine
 
-            wav_bytes = offline_intelligence.synthesize_offline_tts_wav(text)
-            if wav_bytes:
-                return base64.b64encode(wav_bytes).decode("utf-8")
-        except Exception as exc2:
-            logger.debug("Proactive offline SAPI5 fallback skipped: %s", exc2)
+        try:
+            loop = asyncio.new_event_loop()
+            try:
+                res = loop.run_until_complete(dual_voice_engine.synthesize(text, purpose="response"))
+            finally:
+                loop.close()
+            if res.audio_bytes:
+                return base64.b64encode(res.audio_bytes).decode("utf-8")
+        except Exception as exc:
+            logger.debug("Proactive Phase 16 TTS synthesis skipped: %s", exc)
         return ""
 
     def enqueue_notification(

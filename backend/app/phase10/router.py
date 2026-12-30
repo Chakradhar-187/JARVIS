@@ -44,48 +44,12 @@ class ModelCapability:
 MODEL_CATALOG: List[ModelCapability] = [
     ModelCapability(
         provider="gemini",
-        model="gemini-flash-lite-latest",
-        tier="strong",
-        coding_score=0.90,
-        reasoning_score=0.88,
-        speed_score=0.92,
-        cost_weight=0.25,
-        supports_tools=True,
-        supports_vision=True,
-        max_output_tokens=8192,
-    ),
-    ModelCapability(
-        provider="gemini",
-        model="gemini-3.5-flash-lite",
-        tier="fast",
-        coding_score=0.84,
-        reasoning_score=0.82,
-        speed_score=0.95,
-        cost_weight=0.18,
-        supports_tools=True,
-        supports_vision=True,
-        max_output_tokens=8192,
-    ),
-    ModelCapability(
-        provider="gemini",
-        model="gemini-3.8-flash",
-        tier="strong",
-        coding_score=0.85,
-        reasoning_score=0.85,
-        speed_score=0.55,
-        cost_weight=0.55,
-        supports_tools=True,
-        supports_vision=True,
-        max_output_tokens=8192,
-    ),
-    ModelCapability(
-        provider="gemini",
         model="gemini-3-flash-preview",
         tier="strong",
-        coding_score=0.86,
-        reasoning_score=0.86,
-        speed_score=0.60,
-        cost_weight=0.60,
+        coding_score=0.90,
+        reasoning_score=0.90,
+        speed_score=0.58,
+        cost_weight=0.55,
         supports_tools=True,
         supports_vision=True,
         max_output_tokens=8192,
@@ -96,8 +60,8 @@ MODEL_CATALOG: List[ModelCapability] = [
         tier="fast",
         coding_score=0.74,
         reasoning_score=0.74,
-        speed_score=0.92,
-        cost_weight=0.18,
+        speed_score=0.72,
+        cost_weight=0.22,
         supports_tools=True,
         supports_vision=True,
         max_output_tokens=4096,
@@ -108,8 +72,8 @@ MODEL_CATALOG: List[ModelCapability] = [
         tier="strong",
         coding_score=0.89,
         reasoning_score=0.90,
-        speed_score=0.85,
-        cost_weight=0.45,
+        speed_score=0.90,
+        cost_weight=0.30,
         supports_tools=True,
         supports_vision=False,
         max_output_tokens=4096,
@@ -118,10 +82,10 @@ MODEL_CATALOG: List[ModelCapability] = [
         provider="groq",
         model="openai/gpt-oss-20b",
         tier="fast",
-        coding_score=0.72,
-        reasoning_score=0.73,
-        speed_score=0.94,
-        cost_weight=0.20,
+        coding_score=0.76,
+        reasoning_score=0.78,
+        speed_score=0.98,
+        cost_weight=0.12,
         supports_tools=True,
         supports_vision=False,
         max_output_tokens=4096,
@@ -130,10 +94,10 @@ MODEL_CATALOG: List[ModelCapability] = [
         provider="groq",
         model="qwen/qwen3.8-27b",
         tier="balanced",
-        coding_score=0.82,
-        reasoning_score=0.83,
-        speed_score=0.84,
-        cost_weight=0.35,
+        coding_score=0.84,
+        reasoning_score=0.85,
+        speed_score=0.78,
+        cost_weight=0.18,
         supports_tools=True,
         supports_vision=False,
         max_output_tokens=4096,
@@ -360,6 +324,8 @@ class IntelligentModelRouter:
         self._dedup_ttl_sec: float = 25.0
         self._dedup_hits: int = 0
         self._route_counts: Dict[str, int] = {}
+        self._probe_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._probe_ttl_sec: float = 5.0
 
     def analyze_query(
         self,
@@ -381,15 +347,39 @@ class IntelligentModelRouter:
         offline_forced = local_llm_engine.is_effectively_offline()
         gemini_ready = bool((not offline_forced) and gemini_service.is_available and ai_failover.gemini_breaker.allow_request())
         groq_ready = bool((not offline_forced) and groq_service.is_available and ai_failover.groq_breaker.allow_request())
-        hw = offline_intelligence.get_hardware_profile()
-        free_ram_gb = float(hw.get("ram_available_gb", 0.0))
-        ollama_models = offline_intelligence.list_ollama_models_cached()
-        local_llama_ready = local_llm_engine.is_model_available()
+        nvidia_ready = False
+        openrouter_ready = False
+        try:
+            from ..phase18.free_providers import nvidia_provider, openrouter_provider
+
+            nvidia_ready = bool((not offline_forced) and nvidia_provider.is_available and ai_failover.nvidia_breaker.allow_request())
+            openrouter_ready = bool((not offline_forced) and openrouter_provider.is_available and ai_failover.openrouter_breaker.allow_request())
+        except Exception:
+            pass
+        with self._lock:
+            cached_probe = self._probe_cache
+        if cached_probe and (now - cached_probe[0]) <= self._probe_ttl_sec:
+            probe = cached_probe[1]
+        else:
+            hw = offline_intelligence.get_hardware_profile()
+            probe = {
+                "free_ram_gb": float(hw.get("ram_available_gb", 0.0)),
+                "ollama_models": offline_intelligence.list_ollama_models_cached(),
+                "local_llama_ready": local_llm_engine.is_model_available(),
+            }
+            with self._lock:
+                self._probe_cache = (now, probe)
+
+        free_ram_gb = probe["free_ram_gb"]
+        ollama_models = probe["ollama_models"]
+        local_llama_ready = probe["local_llama_ready"]
         degraded = {m: round(exp - now, 1) for m, exp in _DEGRADED_MODELS.items() if exp > now}
 
         return {
             "gemini_ready": gemini_ready,
             "groq_ready": groq_ready,
+            "nvidia_ready": nvidia_ready,
+            "openrouter_ready": openrouter_ready,
             "local_llama_ready": local_llama_ready,
             "ollama_ready": bool(ollama_models),
             "ollama_models": ollama_models,
@@ -420,6 +410,47 @@ class IntelligentModelRouter:
         learned = self._learned_model_bonuses()
 
         candidates: List[ModelCapability] = list(MODEL_CATALOG)
+        # Phase 18: Dynamically include verified free-only NVIDIA Nemotron & OpenRouter :free models
+        try:
+            from ..phase18.free_providers import NVIDIA_FREE_ALLOWLIST, openrouter_provider
+
+            if avail.get("nvidia_ready"):
+                for mid, meta in NVIDIA_FREE_ALLOWLIST.items():
+                    candidates.append(
+                        ModelCapability(
+                            provider="nvidia",
+                            model=mid,
+                            tier=str(meta.get("tier") or "balanced"),
+                            coding_score=float(meta.get("coding_score") or 0.80),
+                            reasoning_score=float(meta.get("reasoning_score") or 0.82),
+                            speed_score=float(meta.get("speed_score") or 0.82),
+                            cost_weight=0.0,  # Strictly free tier
+                            supports_tools=bool(meta.get("supports_tools", True)),
+                            supports_vision=bool(meta.get("supports_vision", False)),
+                            max_output_tokens=4096,
+                        )
+                    )
+            if avail.get("openrouter_ready"):
+                or_cat = openrouter_provider.get_verified_free_catalog()
+                for mid, meta in list(or_cat.items())[:12]:
+                    if not mid.endswith(":free"):
+                        continue
+                    candidates.append(
+                        ModelCapability(
+                            provider="openrouter",
+                            model=mid,
+                            tier=str(meta.get("tier") or "balanced"),
+                            coding_score=float(meta.get("coding_score") or 0.78),
+                            reasoning_score=float(meta.get("reasoning_score") or 0.80),
+                            speed_score=float(meta.get("speed_score") or 0.80),
+                            cost_weight=0.0,  # Strictly $0.00 :free
+                            supports_tools=bool(meta.get("supports_tools", True)),
+                            supports_vision=bool(meta.get("supports_vision", False)),
+                            max_output_tokens=4096,
+                        )
+                    )
+        except Exception:
+            pass
         # Merge any locally discovered Ollama models not statically listed
         known_ollama = {c.model for c in candidates if c.provider == "ollama"}
         for om in avail["ollama_models"]:
@@ -455,13 +486,23 @@ class IntelligentModelRouter:
                 continue
             if cap.provider == "groq" and not avail["groq_ready"]:
                 continue
+            if cap.provider == "nvidia" and not avail.get("nvidia_ready"):
+                continue
+            if cap.provider == "openrouter" and not avail.get("openrouter_ready"):
+                continue
+            any_cloud_ready = bool(
+                avail["gemini_ready"]
+                or avail["groq_ready"]
+                or avail.get("nvidia_ready")
+                or avail.get("openrouter_ready")
+            )
             if cap.provider == "local_llama":
                 if not avail.get("local_llama_ready"):
                     continue
                 if avail["free_ram_gb"] < cap.min_free_ram_gb:
                     continue
                 # Prefer strong cloud models when online; select local_llama automatically offline or when requested
-                if pref == "local_llama" or not (avail["gemini_ready"] or avail["groq_ready"]):
+                if pref == "local_llama" or not any_cloud_ready:
                     scored.append((82.0, cap, ["local_gguf_offline_active"]))
                     continue
                 scored.append((5.0, cap, ["local_gguf_standby"]))
@@ -477,7 +518,7 @@ class IntelligentModelRouter:
                     continue
             if cap.provider == "offline_local":
                 # Keep deterministic offline engine strictly as ultimate offline safety net
-                if avail["gemini_ready"] or avail["groq_ready"] or avail["ollama_ready"]:
+                if any_cloud_ready or avail["ollama_ready"]:
                     base_score = -5.0
                 else:
                     base_score = 40.0
@@ -498,6 +539,9 @@ class IntelligentModelRouter:
                 reasons.append("moderate_balanced")
             else:
                 val = (cap.speed_score * 48.0) + (cap.reasoning_score * 18.0) - (cap.cost_weight * 26.0)
+                if cap.tier == "fast":
+                    val += 6.0
+                    reasons.append("fast_tier_priority")
                 reasons.append("simple_low_latency_quota_saving")
 
             if profile.requires_coding:

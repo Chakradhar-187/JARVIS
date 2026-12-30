@@ -49,14 +49,39 @@ _DESKTOP_EXCLUSIONS = re.compile(
     re.IGNORECASE,
 )
 
+# Distinguish informational/conceptual questions ("How can I build a full-stack website?")
+# from genuine project execution directives unless explicit workspace path is provided.
+_CONCEPTUAL_QUESTION_RE = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+(?:explain|tell\s+me|describe|teach|show\s+how)|"
+    r"how\s+(?:can|do|does|would|should|might)\s+(?:i|you|we|one|a\s+developer)\b|"
+    r"what\s+(?:is|are|does)\b|why\s+(?:do|does|is|are|should)\b|"
+    r"(?:explain|describe|compare|summarize|outline|discuss)\s+(?:how\s+to\s+|the\s+(?:architecture|steps|process)\s+(?:of|to)\s+)?)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_EXECUTE_RE = re.compile(
+    r"(?:\b(?:inside|into|under)\s+(?:[A-Za-z]:\\|\S*\s*workspace|sandbox|approved)\b|"
+    r"^(?:please\s+|jarvis\s+)?(?:build|create|develop|scaffold|implement|make)\s+(?:a|an|the|this|me\s+a)\s+)",
+    re.IGNORECASE,
+)
+
 
 def is_engineering_request(prompt: str) -> bool:
-    """Return True only for multi-step software project / full-stack engineering or workspace debug prompts."""
+    """Return True only for genuine multi-step software project / workspace build directives, never pure questions."""
     text = (prompt or "").strip()
     if len(text) < 12:
         return False
+
+    has_explicit_ws = bool(
+        re.search(r"[A-Za-z]:\\", text)
+        or re.search(r"\b(?:workspace|sandbox)\b", text, re.IGNORECASE)
+    )
+    if _CONCEPTUAL_QUESTION_RE.search(text) and not has_explicit_ws:
+        return False
+    if text.endswith("?") and not _EXPLICIT_EXECUTE_RE.search(text) and not has_explicit_ws:
+        return False
+
     if _DESKTOP_EXCLUSIONS.search(text):
-        # Exception: explicit multi-stack website requests mentioning e.g. 'task management website'
         if not _PROJECT_NOUNS.search(text):
             return False
 
@@ -113,6 +138,16 @@ def dispatch_engineering_chat(prompt: str) -> Optional[Dict[str, Any]]:
             "action": "security_blocked",
             "speech_response": "Blocked: Emergency Stop is active. Reset Emergency Stop to run engineering builds, sir.",
         }
+
+    # If user explicitly asks to build from an attached/uploaded PDF, hand off with extracted requirements!
+    if re.search(r"\b(?:pdf|document|spec|specification|requirements?|uploaded|attached)\b", prompt, re.IGNORECASE):
+        try:
+            from ..phase12.document_intelligence import document_intelligence
+
+            if document_intelligence.list_documents(active_only=True):
+                return document_intelligence.build_project_from_document(prompt)
+        except Exception:
+            pass
 
     hints = _parse_workspace_args(prompt)
     task = dev_manager.start_task_background(

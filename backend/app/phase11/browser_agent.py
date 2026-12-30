@@ -412,6 +412,22 @@ class AutonomousBrowserAgent:
         if security_gateway.is_emergency_stopped():
             return {"success": False, "blocked": True, "speech_response": "Blocked: Emergency Stop is active, sir."}
 
+        if scripted_actions is None:
+            from ..phase15.modes import execution_mode_manager, guide_user_on_screen, preview_planned_tools
+
+            cur_mode = execution_mode_manager.get_mode()
+            if cur_mode == "preview":
+                return preview_planned_tools(
+                    goal,
+                    [{"fn_name": "autonomous_browser_task", "canonical_action": "autonomous_browser_run", "args": {"goal": goal, "start_url": start_url, "chrome_profile": chrome_profile}}],
+                    mode="preview",
+                )
+            if cur_mode == "guide":
+                return guide_user_on_screen(
+                    goal,
+                    planned_calls=[{"fn_name": "autonomous_browser_task", "canonical_action": "autonomous_browser_run"}],
+                )
+
         if not allow_localhost:
             from .local_llm import local_llm_engine
 
@@ -462,8 +478,16 @@ class AutonomousBrowserAgent:
                         accept_downloads=True,
                     )
                     launched_persistent = True
+                    session_mode = f"persistent_chrome_profile:{folder}"
                 except Exception as exc:
+                    session_mode = "isolated_chromium_profile_fallback"
                     logger.info("[BROWSER_AGENT] Persistent profile busy/locked (%s); launching isolated session.", exc)
+            else:
+                session_mode = (
+                    "isolated_chromium_profile_locked"
+                    if (chrome_profile and lock_file.exists())
+                    else "isolated_chromium"
+                )
 
             if not launched_persistent:
                 # Use Playwright's bundled Chromium for isolated sessions; system channel='chrome' can hang on close() on Windows.
@@ -701,6 +725,29 @@ class AutonomousBrowserAgent:
                         step_ok = dest.exists()
                         step_note = f"Downloaded cleanly to {dest}"
 
+                    elif act == "hover":
+                        target = plan.get("target")
+                        loc = self._resolve_locator(page, target)
+                        loc.scroll_into_view_if_needed(timeout=4000)
+                        loc.hover(timeout=5000)
+                        page.wait_for_timeout(200)
+                        step_ok = True
+                        step_note = f"Hovered over {target!r}"
+
+                    elif act == "press_key":
+                        key = str(plan.get("key") or plan.get("target") or "Enter")
+                        page.keyboard.press(key)
+                        page.wait_for_timeout(250)
+                        step_ok = True
+                        step_note = f"Pressed key {key!r}"
+
+                    elif act == "wait_for_text":
+                        txt_wait = str(plan.get("text") or plan.get("target") or "").strip()
+                        if txt_wait:
+                            page.get_by_text(txt_wait).first.wait_for(state="visible", timeout=8000)
+                            step_ok = True
+                            step_note = f"Verified text visible: {txt_wait!r}"
+
                     elif act == "go_back":
                         page.go_back(wait_until="domcontentloaded", timeout=15000)
                         step_ok = True
@@ -747,6 +794,7 @@ class AutonomousBrowserAgent:
             return {
                 "success": True,
                 "task_id": task_id,
+                "session_mode": session_mode,
                 "url": final_obs["url"],
                 "title": final_obs["title"],
                 "steps_executed": len(actions_executed),
@@ -786,6 +834,22 @@ class AutonomousBrowserAgent:
         """Thread-safe entrypoint isolating Playwright Sync inside its dedicated worker thread."""
         if security_gateway.is_emergency_stopped():
             return {"success": False, "blocked": True, "speech_response": "Blocked: Emergency Stop is active, sir."}
+
+        if scripted_actions is None:
+            from ..phase15.modes import execution_mode_manager, guide_user_on_screen, preview_planned_tools
+
+            cur_mode = execution_mode_manager.get_mode()
+            if cur_mode == "preview":
+                return preview_planned_tools(
+                    goal,
+                    [{"fn_name": "autonomous_browser_task", "canonical_action": "autonomous_browser_run", "args": {"goal": goal, "start_url": start_url, "chrome_profile": chrome_profile}}],
+                    mode="preview",
+                )
+            if cur_mode == "guide":
+                return guide_user_on_screen(
+                    goal,
+                    planned_calls=[{"fn_name": "autonomous_browser_task", "canonical_action": "autonomous_browser_run"}],
+                )
 
         if not allow_localhost:
             from .local_llm import local_llm_engine

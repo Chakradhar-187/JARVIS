@@ -88,6 +88,12 @@ GATEWAY_ALLOWLISTED_ACTIONS: Set[str] = {
     # Voice / intent / LLM tool actions
     "emergency_stop",
     "reset_emergency_stop",
+    "identity_switch",
+    "connectivity_override",
+    "orb_control",
+    "voiceid_manage",
+    "provider_key_manage",
+    "telegram_manage",
     "open_whatsapp",
     "close_whatsapp",
     "whatsapp_open_chat",
@@ -189,6 +195,21 @@ GATEWAY_ALLOWLISTED_ACTIONS: Set[str] = {
     "browser_form_submit",
     "browser_upload_file",
     "computer_sensitive_action",
+    # Phase 12 Universal Semantic Routing & Document Intelligence
+    "document_query",
+    "document_summarize",
+    "document_compare",
+    "document_extract_requirements",
+    "multi_tool_execute",
+    # Phase 14 Intelligent Windows Automation (Freefall Hybrid)
+    "windows_agent_execute",
+    "uia_inspect",
+    "uia_action",
+    "change_gate_check",
+    # Phase 15 Freefall Execution Modes
+    "execution_mode_set",
+    "guide_observe",
+    "preview_plan",
 }
 
 EXECUTABLE_EXTENSIONS: Set[str] = {

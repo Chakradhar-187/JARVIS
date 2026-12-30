@@ -4,7 +4,7 @@ import { Hud } from './ui/Hud'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
 import { useStore } from './store'
-import { startVoice, type Voice, type VoiceMode } from './lib/voice'
+import { startVoice, detectClientInterruption, type Voice, type VoiceMode } from './lib/voice'
 import { createSpeaker, cycleVoice, currentVoiceName } from './lib/tts'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
@@ -16,9 +16,10 @@ import { aiService } from './services/aiService'
 import { wsService } from './services/websocketService'
 import { backendService } from './services/backendService'
 import { automationService } from './services/automationService'
-import { authHeaders, setControlToken } from './services/controlAuth'
+import { authHeaders, getControlToken, setControlToken, waitForControlToken } from './services/controlAuth'
 import { fishAudioServiceInstance } from './services/audioService'
 import { audioRecorder } from './lib/audioRecorder'
+import { streamAudio } from './lib/streamAudio'
 import { BACKEND_URL } from './config'
 
 const AWAIT_SPEECH_MS = 16000
@@ -28,9 +29,12 @@ const newId = () =>
   globalThis.crypto?.randomUUID?.() ??
   `id${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 
-const NAME = '(?:jarvis|jarvys|jervis|travis|jarviss|java\'s|jarv)'
-const BARE_NAME = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME}[\\s,.!?]*$`, 'i')
-const LEADING_NAME = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME}\\b[\\s,.:!?-]*`, 'i')
+const NAME_JARVIS = '(?:jarvis|jarvys|jervis|travis|jarviss|java\'s|jarv)'
+const NAME_ULTRON = '(?:ultron|altron|ultra\\s*on|ultran|oltron)'
+const BARE_JARVIS = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME_JARVIS}[\\s,.!?]*$`, 'i')
+const LEADING_JARVIS = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME_JARVIS}\\b[\\s,.:!?-]*`, 'i')
+const BARE_ULTRON = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME_ULTRON}[\\s,.!?]*$`, 'i')
+const LEADING_ULTRON = new RegExp(`^(?:hey|hi|ok|okay|yo)?\\s*${NAME_ULTRON}\\b[\\s,.:!?-]*`, 'i')
 
 export default function App() {
   const store = useStore
@@ -41,6 +45,7 @@ export default function App() {
   const booting = useRef(false)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const spaceDownAt = useRef<number | null>(null)
+  const pendingDocsLoad = useRef(false)
   const cameraToggling = useRef(false)
   const proactiveQueue = useRef<{ msg: string; announceVoice: boolean; audioB64?: string }[]>([])
 
@@ -55,6 +60,10 @@ export default function App() {
     if (micReacquireTimer.current) {
       clearTimeout(micReacquireTimer.current)
       micReacquireTimer.current = null
+    }
+    if (streamAudio.streaming) {
+      streamAudio.cancel()
+      store.getState().setMicStreaming(false)
     }
     voice.current?.pause()
     setMicTrackPaused(true)
@@ -103,20 +112,30 @@ export default function App() {
     idleTimer.current = setTimeout(goDormant, windowMs)
   }
 
-  const handleInterrupt = () => {
+  const handleInterrupt = (reason = 'keyboard_or_ui_abort') => {
+    if (streamAudio.streaming) {
+      streamAudio.cancel()
+    }
+    if (audioRecorder.recording) {
+      audioRecorder.cancel()
+    }
     silence()
     aiService.interrupt()
+    wsService.send('interrupt', { reason, kind: 'speech_stop' })
     wsService.send('stop_speech', {})
     turn.current++
     const s = store.getState()
     s.setActiveTool(null)
+    s.setMicStreaming(false)
+    s.setPartialTranscript('')
+    s.setSpeculativeBadge('')
     music.working(false)
     sfx.duck(false)
     music.duck(false)
     s.setPhase('dormant')
   }
 
-  const respond = async (said: string): Promise<void> => {
+  const respond = async (said: string, src: 'voice' | 'text' = 'voice'): Promise<void> => {
     const mine = ++turn.current
     const stale = () => mine !== turn.current
 
@@ -125,10 +144,30 @@ export default function App() {
     s.clearPanels()
     s.clearBlades()
     s.setCaption('')
-    s.pushTurn({ id: newId(), role: 'user', text: said })
+    s.pushTurn({ id: newId(), role: 'user', text: said, source: src, at: Date.now() })
     s.setPhase('thinking')
+    void fishAudioServiceInstance.unlock()
 
-    const spk = createSpeaker()
+    const turnStartedAt = performance.now()
+    let ttftMs: number | undefined
+    let ttfaMs: number | undefined
+    let resolvedProvider: string | undefined
+
+    const spk = createSpeaker({
+      purpose: 'response',
+      identity: s.identity,
+      onFirstAudio: () => {
+        if (ttfaMs === undefined) {
+          ttfaMs = Math.round(performance.now() - turnStartedAt)
+          const curM = store.getState().latencyMetrics
+          store.getState().setLatencyMetrics({
+            ...curM,
+            ttfaMs,
+            recordedAt: Date.now(),
+          })
+        }
+      },
+    })
     speaker.current = spk
     sfx.duck(true)
     music.duck(true)
@@ -181,12 +220,17 @@ export default function App() {
       timestamp: Date.now(),
     }))
 
+    const activeDocIds = s.attachedDocs.filter((d) => d.active !== false).map((d) => d.doc_id)
+
     try {
       await aiService.streamAsk(said, history, {
         onDelta: (delta: string) => {
           if (stale()) return
           if (!started) {
             started = true
+            if (ttftMs === undefined) {
+              ttftMs = Math.round(performance.now() - turnStartedAt)
+            }
             store.getState().setPhase('speaking')
             store.getState().setLooking(null)
             store.getState().setActiveTool(null)
@@ -197,6 +241,20 @@ export default function App() {
           store.getState().appendToLastTurn(delta)
           spk.push(delta)
         },
+        onMetrics: (meta) => {
+          if (stale()) return
+          if (meta.provider) resolvedProvider = meta.provider
+          if (typeof meta.ttft_ms === 'number') ttftMs = Math.round(meta.ttft_ms)
+          const curM = store.getState().latencyMetrics
+          store.getState().setLatencyMetrics({
+            sttMs: curM?.sttMs,
+            ttftMs,
+            ttfaMs,
+            totalMs: typeof meta.total_ms === 'number' ? Math.round(meta.total_ms) : Math.round(performance.now() - turnStartedAt),
+            provider: resolvedProvider ?? meta.provider,
+            recordedAt: Date.now(),
+          })
+        },
         onToolCall: (name: string) => {
           if (stale()) return
           if (!started) store.getState().setPhase('tooling')
@@ -204,11 +262,20 @@ export default function App() {
           sfx.play('tool')
           music.working(true)
         },
-      }, liveCameraB64)
+      }, liveCameraB64, activeDocIds)
 
       if (stale()) return
       await spk.end()
       if (stale()) return
+      const curM = store.getState().latencyMetrics
+      store.getState().setLatencyMetrics({
+        sttMs: curM?.sttMs,
+        ttftMs,
+        ttfaMs,
+        totalMs: Math.round(performance.now() - turnStartedAt),
+        provider: resolvedProvider ?? curM?.provider,
+        recordedAt: Date.now(),
+      })
       sfx.play('done')
     } catch (err) {
       if (stale()) return
@@ -259,10 +326,11 @@ export default function App() {
     }
 
     store.getState().setPhase('waking')
+    const curId = store.getState().identity
     pauseMicForSpeech()
-    const greeting = createSpeaker()
+    const greeting = createSpeaker({ purpose: 'intro', identity: curId })
     speaker.current = greeting
-    greeting.say('At your service, sir.')
+    greeting.say(curId === 'ultron' ? 'Listening. Be concise.' : 'At your service, sir.')
     void greeting.end().finally(() => {
       if (speaker.current === greeting) speaker.current = null
       resumeMicAfterSpeech()
@@ -296,21 +364,38 @@ export default function App() {
     const curPhase = store.getState().phase
     if (curPhase === 'offline' || curPhase === 'boot' || curPhase === 'dormant') return
 
-    if (BARE_NAME.test(text)) {
+    const wasBusy =
+      curPhase === 'thinking' || curPhase === 'tooling' || curPhase === 'speaking'
+    if (detectClientInterruption(text) && (wasBusy || speaker.current !== null)) {
+      handleInterrupt('voice_interrupt_phrase')
+      return
+    }
+
+    const curId = store.getState().identity
+    const bareRe = curId === 'ultron' ? BARE_ULTRON : BARE_JARVIS
+    const leadRe = curId === 'ultron' ? LEADING_ULTRON : LEADING_JARVIS
+    if (bareRe.test(text)) {
       listen(AWAIT_SPEECH_MS)
       return
     }
-    const said = text.replace(LEADING_NAME, '').trim()
+    const said = text.replace(leadRe, '').trim()
     if (!said) {
       listen(AWAIT_SPEECH_MS)
       return
     }
+    if (detectClientInterruption(said) && (wasBusy || speaker.current !== null)) {
+      handleInterrupt('voice_interrupt_phrase')
+      return
+    }
 
+    store.getState().setPartialTranscript('')
+    store.getState().setSpeculativeBadge('')
     void respond(said)
   }
 
   const onPartial = (text: string) => {
     store.getState().setCaption(text)
+    store.getState().setPartialTranscript(text)
   }
 
   const onVoiceError = (message: string) => {
@@ -341,6 +426,7 @@ export default function App() {
     const s = store.getState()
 
     await sfx.unlockAudio()
+    await fishAudioServiceInstance.unlock()
     sfx.play('boot')
     music.enable()
     music.playBoot()
@@ -357,6 +443,8 @@ export default function App() {
     try {
       voice.current = await startVoice({
         mode,
+        lang: () => store.getState().voiceLang,
+        identity: () => store.getState().identity,
         onWake,
         onSpeechStart,
         onPartial,
@@ -367,9 +455,39 @@ export default function App() {
       console.warn('[jarvis] SpeechRecognition could not be armed:', err)
     }
 
+    if (getControlToken()) {
+      void automationService.listPhase12Documents(true).then((docs) => {
+        if (docs.length > 0) store.getState().setAttachedDocs(docs)
+      })
+    } else {
+      pendingDocsLoad.current = true
+    }
+
     // Direct transition from 1st interface to 3rd interface (STANDBY)
     s.setPhase('dormant')
     booting.current = false
+
+    // Wait briefly for WebSocket control_token before intro TTS so startup never hits HTTP 403
+    void waitForControlToken(2000).then(() => {
+      if (store.getState().phase === 'offline') return
+      const curState = store.getState()
+      const introPhrase =
+        curState.identity === 'ultron'
+          ? curState.internetOnline
+            ? 'Ultron online. Systems primed. State your objective.'
+            : 'Ultron online in isolated local mode. Speak.'
+          : curState.internetOnline
+            ? 'At your service, sir. All systems are online.'
+            : 'JARVIS offline systems engaged, sir. Local intelligence is standing by.'
+      pauseMicForSpeech()
+      const introSpk = createSpeaker({ purpose: 'intro', identity: curState.identity })
+      speaker.current = introSpk
+      introSpk.say(introPhrase)
+      void introSpk.end().finally(() => {
+        if (speaker.current === introSpk) speaker.current = null
+        resumeMicAfterSpeech()
+      })
+    })
   }
 
   // Auto-connect to backend WebSocket & health checks
@@ -380,14 +498,23 @@ export default function App() {
       },
       onEnd: () => {
         // Keep mic released while multi-sentence queue is still pumping; only resume when turn finishes
+        if (!speaker.current && !fishAudioServiceInstance.isPlayingOrQueued()) {
+          resumeMicAfterSpeech()
+        }
+      },
+      onQueueDrain: () => {
         if (!speaker.current) {
+          const st = store.getState()
+          if (st.phase === 'speaking') {
+            st.setPhase('dormant')
+          }
           resumeMicAfterSpeech()
         }
       },
     })
 
     void backendService.checkHealth().then((h) => {
-      if (h.status === 'ok') {
+      if (h.status === 'ok' || h.status === 'online' || h.status === 'offline') {
         store.getState().setBackendOnline(true)
       }
     })
@@ -395,6 +522,7 @@ export default function App() {
     wsService.connect()
 
     const refreshPhase8Stats = async () => {
+      if (!getControlToken()) return
       try {
         const [mem, docs, tel] = await Promise.all([
           automationService.getPhase8Memory(),
@@ -424,9 +552,17 @@ export default function App() {
       }
       const online = payload?.status === 'connected'
       store.getState().setBackendOnline(online)
-      if (online) {
-        if (typeof payload.control_token === 'string') {
+      if (payload?.status === 'disconnected') {
+        setControlToken(null)
+      } else if (online) {
+        if (typeof payload.control_token === 'string' && payload.control_token.trim()) {
           setControlToken(payload.control_token)
+          if (pendingDocsLoad.current) {
+            pendingDocsLoad.current = false
+            void automationService.listPhase12Documents(true).then((docs) => {
+              if (docs.length > 0) store.getState().setAttachedDocs(docs)
+            })
+          }
         }
         store.getState().setError(null)
         if (typeof payload.emergency_stop_active === 'boolean') {
@@ -453,8 +589,115 @@ export default function App() {
         if (p11) {
           store.getState().setPhase11(p11)
         }
-        void refreshPhase8Stats()
+        const p13 = (payload as { phase13_status?: { streaming?: { audio_profile?: { warning?: string | null } } } }).phase13_status
+        if (p13?.streaming?.audio_profile) {
+          const warn = p13.streaming.audio_profile.warning ?? null
+          store.getState().setBtAudioWarning(warn)
+          fishAudioServiceInstance.setBluetoothActiveHint(Boolean(warn))
+        }
+        const p15 = (payload as { phase15_mode?: { mode?: import('./store').ExecutionModeType } }).phase15_mode
+        if (p15?.mode) {
+          store.getState().setExecutionMode(p15.mode)
+        }
+        const p16 = (payload as {
+          phase16_state?: {
+            identity?: import('./store').AssistantIdentity
+            internet_online?: boolean
+            orb_running?: boolean
+            orb_color?: 'blue' | 'red'
+            hud_color?: 'blue' | 'red'
+          }
+        }).phase16_state
+        if (p16) {
+          if (p16.identity === 'jarvis' || p16.identity === 'ultron') {
+            store.getState().setIdentity(p16.identity)
+          }
+          if (typeof p16.internet_online === 'boolean') {
+            store.getState().setInternetOnline(p16.internet_online)
+          }
+          if (typeof p16.orb_running === 'boolean') {
+            store.getState().setOrbRunning(p16.orb_running)
+          }
+          if (p16.orb_color && p16.hud_color) {
+            store.getState().setPhase16Colors(p16.orb_color, p16.hud_color)
+          }
+        }
+        if (getControlToken()) {
+          void refreshPhase8Stats()
+        }
       }
+    })
+
+    const unbindSttPartial = wsService.on('stt_partial', (data: unknown) => {
+      const payload = data as {
+        text?: string
+        language?: string
+        latency_ms?: number
+        speculative_plan?: {
+          intent_category?: string
+          side_effect_blocked?: boolean
+          is_interruption?: boolean
+        }
+      }
+      if (payload?.text) {
+        store.getState().setPartialTranscript(payload.text)
+        store.getState().setCaption(payload.text)
+      }
+      const plan = payload?.speculative_plan
+      if (plan?.is_interruption) {
+        store.getState().setSpeculativeBadge('INTERRUPT DETECTED')
+      } else if (plan?.side_effect_blocked) {
+        store.getState().setSpeculativeBadge('SPEC: ACTION HELD UNTIL FINAL')
+      } else if (plan?.intent_category && plan.intent_category !== 'empty') {
+        store.getState().setSpeculativeBadge(`SPEC: ${plan.intent_category.replace(/_/g, ' ').toUpperCase()}`)
+      }
+    })
+
+    const unbindSttFinal = wsService.on('stt_final', (data: unknown) => {
+      const payload = data as { text?: string; latency_ms?: number; reused_early_transcript?: boolean }
+      store.getState().setMicStreaming(false)
+      store.getState().setPartialTranscript('')
+      store.getState().setSpeculativeBadge(
+        payload?.reused_early_transcript ? 'EARLY STT REUSED (0 EXTRA CALL)' : '',
+      )
+      if (typeof payload?.latency_ms === 'number') {
+        const curM = store.getState().latencyMetrics
+        store.getState().setLatencyMetrics({ ...curM, sttMs: Math.round(payload.latency_ms), recordedAt: Date.now() })
+      }
+      if (payload?.text) {
+        store.getState().pushTurn({ id: newId(), role: 'user', text: payload.text })
+        store.getState().setPhase('thinking')
+      }
+    })
+
+    const unbindWsStreamStart = wsService.on('stream_start', () => {
+      const st = store.getState()
+      if (st.phase === 'listening' || st.phase === 'thinking' || st.phase === 'dormant') {
+        st.setPhase('speaking')
+        st.pushTurn({ id: newId(), role: 'jarvis', text: '' })
+      }
+    })
+
+    const unbindWsStreamDelta = wsService.on('stream_delta', (data: unknown) => {
+      const payload = data as { delta?: string }
+      if (payload?.delta) {
+        store.getState().appendToLastTurn(payload.delta)
+      }
+    })
+
+    const unbindWsStreamEnd = wsService.on('stream_end', () => {
+      const st = store.getState()
+      st.setSpeculativeBadge('')
+      // Keep 'speaking' phase & mic paused if sentence audio chunks are still queued or playing
+      if (st.phase === 'speaking' && !fishAudioServiceInstance.isPlayingOrQueued()) {
+        st.setPhase('dormant')
+      }
+    })
+
+    const unbindStreamCancel = wsService.on('audio_stream_cancelled', () => {
+      store.getState().setMicStreaming(false)
+      store.getState().setPartialTranscript('')
+      store.getState().setSpeculativeBadge('')
     })
 
     const unbindPhase7 = wsService.on('phase7_update', (data: unknown) => {
@@ -567,6 +810,7 @@ export default function App() {
     }
 
     const unbindPhase9Update = wsService.on('phase9_update', () => {
+      if (!getControlToken()) return
       void automationService.getPhase9Status().then((p9) => {
         if (p9) store.getState().setPhase9(p9)
       })
@@ -587,29 +831,59 @@ export default function App() {
         })
         drainProactiveQueue()
       }
+      if (!getControlToken()) return
       void automationService.getPhase9Status().then((p9) => {
         if (p9) store.getState().setPhase9(p9)
       })
     })
 
     const unbindProactiveQueued = wsService.on('proactive_queued', () => {
+      if (!getControlToken()) return
       void automationService.getPhase9Status().then((p9) => {
         if (p9) store.getState().setPhase9(p9)
       })
     })
 
     const unbindAudioReady = wsService.on('audio_ready', (data: unknown) => {
-      const payload = data as { audio?: string }
+      const payload = data as { audio?: string; text?: string }
       if (payload?.audio) {
-        void fishAudioServiceInstance.playBase64(payload.audio)
+        pauseMicForSpeech()
+        const st = store.getState()
+        if (st.phase !== 'offline' && st.phase !== 'boot') {
+          st.setPhase('speaking')
+        }
+        fishAudioServiceInstance.enqueueBase64(payload.audio, undefined, undefined, payload.text)
       }
     })
+
+    const applyPhase16Payload = (data: unknown) => {
+      const p = data as {
+        identity?: import('./store').AssistantIdentity
+        internet_online?: boolean
+        orb_color?: 'blue' | 'red'
+        hud_color?: 'blue' | 'red'
+      }
+      if (!p) return
+      if (p.identity === 'jarvis' || p.identity === 'ultron') {
+        store.getState().setIdentity(p.identity)
+      }
+      if (typeof p.internet_online === 'boolean') {
+        store.getState().setInternetOnline(p.internet_online)
+      }
+      if (p.orb_color && p.hud_color) {
+        store.getState().setPhase16Colors(p.orb_color, p.hud_color)
+      }
+    }
+
+    const unbindIdentityState = wsService.on('identity_state', applyPhase16Payload)
+    const unbindConnectivityState = wsService.on('connectivity_state', applyPhase16Payload)
+    const unbindPhase16State = wsService.on('phase16_state', applyPhase16Payload)
 
     const pingInterval = setInterval(() => {
       if (!wsService.isConnected) {
         wsService.connect()
         void backendService.checkHealth().then((h) => {
-          store.getState().setBackendOnline(h.status === 'ok')
+          store.getState().setBackendOnline(h.status === 'ok' || h.status === 'online' || h.status === 'offline')
         })
       } else {
         wsService.send('ping', {})
@@ -621,6 +895,12 @@ export default function App() {
     return () => {
       clearInterval(pingInterval)
       unbindConn()
+      unbindSttPartial()
+      unbindSttFinal()
+      unbindWsStreamStart()
+      unbindWsStreamDelta()
+      unbindWsStreamEnd()
+      unbindStreamCancel()
       unbindPhase7()
       unbindPhase9Update()
       unbindProactiveNotif()
@@ -635,6 +915,10 @@ export default function App() {
       unbindInterrupted()
       unbindReminderDue()
       unbindAudioReady()
+      unbindIdentityState()
+      unbindConnectivityState()
+      unbindPhase16State()
+      streamAudio.cancel()
       wsService.disconnect()
     }
   }, [])
@@ -648,6 +932,7 @@ export default function App() {
       phase === 'waking'
     if (wsService.isConnected) {
       wsService.send('speech_state', { speech_busy: busy })
+      wsService.send('set_orb_phase', { phase })
     }
     if (!busy && !store.getState().emergencyStopped && proactiveQueue.current.length > 0 && !speaker.current) {
       const next = proactiveQueue.current.shift()
@@ -702,6 +987,14 @@ export default function App() {
     pump()
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const cur = store.getState().phase
+        if (cur !== 'offline' && cur !== 'boot') {
+          e.preventDefault()
+          handleInterrupt('keyboard_escape')
+          return
+        }
+      }
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
 
@@ -807,11 +1100,42 @@ export default function App() {
         return
       }
 
-      // Record voice for Gemini Speech Recognition
+      // Phase 13 Push-to-Talk: prefer low-latency 16kHz PCM WebSocket streaming with EarlyTranscriber;
+      // fall back seamlessly to REST `/api/audio/transcribe` when WebSocket is offline.
+      // Keep strictly ONE active microphone listener: pause SpeechRecognition during PTT stream/recording
+      voice.current?.pause()
       spaceDownAt.current = Date.now()
       store.getState().setPhase('listening')
-      store.getState().setCaption('RECORDING MIC FOR GEMINI STT...')
-      void audioRecorder.start()
+      store.getState().setPartialTranscript('')
+      store.getState().setSpeculativeBadge('')
+      if (wsService.isConnected) {
+        const curState = store.getState()
+        const history = curState.turns.map((t) => ({
+          role: t.role === 'jarvis' ? 'assistant' : 'user',
+          content: t.text,
+        }))
+        const docIds = curState.attachedDocs.filter((d) => d.active !== false).map((d) => d.doc_id)
+        store.getState().setMicStreaming(true)
+        store.getState().setCaption('STREAMING MIC (ENGLISH)...')
+        void streamAudio
+          .start({
+            language: 'en',
+            mode: 'ptt',
+            autoRespond: true,
+            history,
+            docIds,
+          })
+          .then((ok) => {
+            if (!ok) {
+              store.getState().setMicStreaming(false)
+              store.getState().setCaption('RECORDING MIC FOR STT...')
+              void audioRecorder.start()
+            }
+          })
+      } else {
+        store.getState().setCaption('RECORDING MIC FOR STT...')
+        void audioRecorder.start()
+      }
     }
 
     const onKeyUp = async (e: KeyboardEvent) => {
@@ -825,13 +1149,34 @@ export default function App() {
 
       const duration = Date.now() - downAt
 
+      if (streamAudio.streaming) {
+        store.getState().setMicStreaming(false)
+        if (duration < 350) {
+          streamAudio.cancel()
+          onWake('')
+          return
+        }
+        const curState = store.getState()
+        const history = curState.turns.map((t) => ({
+          role: t.role === 'jarvis' ? 'assistant' : 'user',
+          content: t.text,
+        }))
+        const docIds = curState.attachedDocs.filter((d) => d.active !== false).map((d) => d.doc_id)
+        store.getState().setCaption('FINALIZING STREAM...')
+        streamAudio.finish({ history, docIds, autoRespond: true })
+        resumeMicAfterSpeech()
+        return
+      }
+
       if (audioRecorder.recording) {
-        store.getState().setCaption('TRANSCRIBING WITH GEMINI...')
+        store.getState().setCaption('TRANSCRIBING AUDIO...')
         const recorded = await audioRecorder.stop()
         if (recorded && recorded.blob.size > 2000) {
           try {
+            const sttStarted = performance.now()
             const formData = new FormData()
             formData.append('file', recorded.blob, 'voice_input.webm')
+            formData.append('language', 'en')
             const res = await fetch(`${BACKEND_URL}/api/audio/transcribe`, {
               method: 'POST',
               headers: authHeaders(),
@@ -840,6 +1185,9 @@ export default function App() {
             if (res.ok) {
               const data = await res.json()
               const transcript = data.text?.trim()
+              const sttMs = Math.round(typeof data.latency_ms === 'number' ? data.latency_ms : performance.now() - sttStarted)
+              const curM = store.getState().latencyMetrics
+              store.getState().setLatencyMetrics({ ...curM, sttMs, recordedAt: Date.now() })
               if (transcript) {
                 store.getState().setCaption('')
                 void respond(transcript)
@@ -855,6 +1203,8 @@ export default function App() {
 
       if (duration < 350) {
         onWake('')
+      } else {
+        resumeMicAfterSpeech()
       }
     }
 
@@ -943,18 +1293,184 @@ export default function App() {
     }
   }
 
+  const handleToggleMic = async () => {
+    void fishAudioServiceInstance.unlock()
+    const st = store.getState()
+    if (st.phase === 'offline' || st.phase === 'boot') return
+    if (streamAudio.streaming) {
+      st.setMicStreaming(false)
+      const history = st.turns.map((t) => ({
+        role: t.role === 'jarvis' ? 'assistant' : 'user',
+        content: t.text,
+      }))
+      const docIds = st.attachedDocs.filter((d) => d.active !== false).map((d) => d.doc_id)
+      st.setCaption('FINALIZING STREAM...')
+      streamAudio.finish({ history, docIds, autoRespond: true })
+      resumeMicAfterSpeech()
+      return
+    }
+    if (audioRecorder.recording) {
+      st.setMicStreaming(false)
+      st.setCaption('TRANSCRIBING AUDIO...')
+      const recorded = await audioRecorder.stop()
+      if (recorded && recorded.blob.size > 1500) {
+        try {
+          const sttStarted = performance.now()
+          const formData = new FormData()
+          formData.append('file', recorded.blob, 'voice_input.webm')
+          formData.append('language', 'en')
+          const res = await fetch(`${BACKEND_URL}/api/audio/transcribe`, {
+            method: 'POST',
+            headers: authHeaders(),
+            body: formData,
+          })
+          if (res.ok) {
+            const data = await res.json()
+            const transcript = data.text?.trim()
+            const curM = store.getState().latencyMetrics
+            store.getState().setLatencyMetrics({
+              ...curM,
+              sttMs: Math.round(typeof data.latency_ms === 'number' ? data.latency_ms : performance.now() - sttStarted),
+              recordedAt: Date.now(),
+            })
+            if (transcript) {
+              st.setCaption('')
+              void respond(transcript)
+              return
+            }
+          }
+        } catch (err) {
+          console.warn('[Mic Button] Transcription error:', err)
+        }
+      }
+      st.setCaption('')
+      resumeMicAfterSpeech()
+      return
+    }
+    voice.current?.pause()
+    st.setPhase('listening')
+    st.setPartialTranscript('')
+    st.setSpeculativeBadge('')
+    const history = st.turns.map((t) => ({
+      role: t.role === 'jarvis' ? 'assistant' : 'user',
+      content: t.text,
+    }))
+    const docIds = st.attachedDocs.filter((d) => d.active !== false).map((d) => d.doc_id)
+    if (wsService.isConnected) {
+      st.setMicStreaming(true)
+      st.setCaption('LISTENING (ENGLISH)...')
+      const ok = await streamAudio.start({
+        language: 'en',
+        mode: 'ptt',
+        autoRespond: true,
+        history,
+        docIds,
+      })
+      if (!ok) {
+        st.setMicStreaming(false)
+        st.setCaption('RECORDING MIC (ENGLISH)...')
+        st.setMicStreaming(true)
+        await audioRecorder.start()
+      }
+    } else {
+      st.setMicStreaming(true)
+      st.setCaption('RECORDING MIC (ENGLISH)...')
+      await audioRecorder.start()
+    }
+  }
+
+  const handleToggleIdentity = async () => {
+    const cur = store.getState().identity
+    const next: import('./store').AssistantIdentity = cur === 'ultron' ? 'jarvis' : 'ultron'
+    store.getState().setIdentity(next)
+    const res = await automationService.setPhase16Identity(next, 'hud_switch')
+    if (res?.success && (res.identity === 'jarvis' || res.identity === 'ultron')) {
+      store.getState().setIdentity(res.identity)
+      if (typeof res.internet_online === 'boolean') {
+        store.getState().setInternetOnline(res.internet_online)
+      }
+      if (res.speech_response && store.getState().phase !== 'offline') {
+        store.getState().pushTurn({ id: newId(), role: 'jarvis', text: res.speech_response })
+      }
+    } else if (!res?.success) {
+      store.getState().setIdentity(cur)
+    }
+  }
+
+  const handleToggleOrb = async () => {
+    const nextStart = !store.getState().orbRunning
+    const res = await automationService.togglePhase16Orb(nextStart)
+    store.getState().setOrbRunning(Boolean(res?.running))
+  }
+
+  const handleSetExecutionMode = async (next: import('./store').ExecutionModeType) => {
+    const cur = store.getState().executionMode
+    store.getState().setExecutionMode(next)
+    const res = await automationService.setPhase15ExecutionMode(next)
+    if (res?.success && res.mode) {
+      store.getState().setExecutionMode(res.mode as import('./store').ExecutionModeType)
+    } else if (!res?.success) {
+      store.getState().setExecutionMode(cur)
+    }
+  }
+
+  const handleCycleExecutionMode = async () => {
+    const order = ['autonomous', 'guide', 'preview'] as const
+    const cur = store.getState().executionMode
+    await handleSetExecutionMode(order[(order.indexOf(cur) + 1) % order.length])
+  }
+
+  const handleAttachPdf = async (file: File) => {
+    store.getState().setCaption(`UPLOADING PDF: ${file.name}...`)
+    const res = await automationService.uploadPhase12Pdf(file)
+    store.getState().setCaption('')
+    if (res && res.success) {
+      store.getState().addAttachedDoc({
+        doc_id: res.doc_id,
+        filename: res.filename,
+        page_count: res.page_count,
+        ocr_pages: res.ocr_pages,
+        table_count: res.table_count,
+        redacted_categories: res.redacted_categories || [],
+        injection_warnings: res.injection_warnings || [],
+        active: true,
+      })
+      const ocrNote = res.ocr_pages > 0 ? ` (${res.ocr_pages} OCR page${res.ocr_pages > 1 ? 's' : ''})` : ''
+      const redNote = (res.redacted_categories || []).length > 0 ? ' [Sensitive data auto-redacted]' : ''
+      store.getState().pushTurn({
+        id: newId(),
+        role: 'jarvis',
+        text: `PDF attached cleanly, sir: ${res.filename} (${res.page_count} page${res.page_count > 1 ? 's' : ''}${ocrNote}).${redNote} Ask me to summarize, answer questions with page citations, extract requirements, or compare it.`,
+      })
+    } else {
+      store.getState().setError(res?.error || 'Could not upload PDF.')
+    }
+  }
+
+  const handleRemoveAttachedDoc = async (docId: string) => {
+    store.getState().removeAttachedDoc(docId)
+    await automationService.deletePhase12Document(docId)
+  }
+
   return (
     <>
       <Scene />
       <Hud
-        onSendMessage={(msg) => void respond(msg)}
-        onInterrupt={handleInterrupt}
+        onSendMessage={(msg, src) => void respond(msg, src ?? 'text')}
+        onInterrupt={() => handleInterrupt('hud_abort_btn')}
         onApprovalDecision={(id, decision, always) => void handleApprovalDecision(id, decision, always)}
         onToggleEmergencyStop={() => void handleToggleEmergencyStop()}
         onCancelDevTask={(taskId) => void handleCancelDevTask(taskId)}
         onDisconnectMcp={(name) => void handleDisconnectMcp(name)}
         onToggleSkill={(name, enabled) => void handleToggleSkill(name, enabled)}
         onRunSkill={(name) => void handleRunSkill(name)}
+        onCycleExecutionMode={() => void handleCycleExecutionMode()}
+        onSetExecutionMode={(mode) => void handleSetExecutionMode(mode)}
+        onToggleIdentity={() => void handleToggleIdentity()}
+        onToggleOrb={() => void handleToggleOrb()}
+        onToggleMic={() => void handleToggleMic()}
+        onAttachPdf={(file) => void handleAttachPdf(file)}
+        onRemoveAttachedDoc={(docId) => void handleRemoveAttachedDoc(docId)}
       />
       <Diagnostics />
       <Ignition onStart={() => void powerOn()} />

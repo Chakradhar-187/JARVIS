@@ -565,6 +565,125 @@ export class WindowsDesktopAutomationService implements AutomationService {
     }
   }
 
+  async uploadPhase12Pdf(file: File): Promise<any> {
+    try {
+      const fd = new FormData()
+      fd.append('file', file, file.name)
+      const res = await fetch(`${BACKEND_URL}/api/phase12/documents/upload`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: fd,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        return { success: false, error: data.detail || `Upload failed (${res.status})` }
+      }
+      return data
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'PDF upload network error' }
+    }
+  }
+
+  async listPhase12Documents(activeOnly = false): Promise<any[]> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase12/documents?active_only=${activeOnly ? 'true' : 'false'}`, {
+        headers: authHeaders(),
+      })
+      if (!res.ok) return []
+      const data = await res.json()
+      return data.documents || []
+    } catch {
+      return []
+    }
+  }
+
+  async deletePhase12Document(docId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase12/documents/${encodeURIComponent(docId)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  async setPhase12ActiveDocuments(docIds: string[]): Promise<any[]> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase12/documents/active`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ doc_ids: docIds }),
+      })
+      if (!res.ok) return []
+      const data = await res.json()
+      return data.active_documents || []
+    } catch {
+      return []
+    }
+  }
+
+  async setPhase15ExecutionMode(mode: 'autonomous' | 'guide' | 'preview'): Promise<{ success?: boolean; mode?: string }> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase15/mode`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ mode }),
+      })
+      if (!res.ok) return { success: false }
+      return await res.json()
+    } catch {
+      return { success: false }
+    }
+  }
+
+  async setPhase16Identity(identity: 'jarvis' | 'ultron', source = 'ui'): Promise<{
+    success?: boolean
+    identity?: 'jarvis' | 'ultron'
+    internet_online?: boolean
+    orb_color?: 'blue' | 'red'
+    hud_color?: 'blue' | 'red'
+    speech_response?: string
+  }> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase16/identity`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ identity, source }),
+      })
+      if (!res.ok) return { success: false }
+      return await res.json()
+    } catch {
+      return { success: false }
+    }
+  }
+
+  async togglePhase16Orb(start: boolean): Promise<{ running?: boolean; pid?: number | null; rss_mb?: number }> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase16/orb/${start ? 'start' : 'stop'}`, {
+        method: 'POST',
+        headers: authHeaders(),
+      })
+      if (!res.ok) return { running: false }
+      return await res.json()
+    } catch {
+      return { running: false }
+    }
+  }
+
+  async getPhase16Status(): Promise<any | null> {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/phase16/status`, {
+        headers: authHeaders(),
+      })
+      if (!res.ok) return null
+      return await res.json()
+    } catch {
+      return null
+    }
+  }
+
   async getSystemStatus(): Promise<{ cpuPercent: number; ramPercent: number; activeWindows: string[] }> {
     const wins = await this.getActiveWindows()
     return {

@@ -168,6 +168,8 @@ class LLMFailoverService:
             recovery_timeout_sec=35.0,
         )
         self.groq_breaker = ProviderCircuitBreaker(name="groq", failure_threshold=3, latency_threshold_sec=15.0)
+        self.nvidia_breaker = ProviderCircuitBreaker(name="nvidia", failure_threshold=2, latency_threshold_sec=22.0, recovery_timeout_sec=45.0)
+        self.openrouter_breaker = ProviderCircuitBreaker(name="openrouter", failure_threshold=2, latency_threshold_sec=22.0, recovery_timeout_sec=45.0)
         self._lock = threading.RLock()
         self._session_state: Dict[str, Dict[str, Any]] = {}
 
@@ -217,9 +219,11 @@ class LLMFailoverService:
         if not gemini_service.is_available or not gemini_service.client:
             raise RuntimeError(gemini_service.get_status().get("cooldown_reason") or "Gemini unavailable")
 
+        from ..phase16.identity import identity_manager
+
         contents = gemini_service._build_contents(prompt, history)
         cfg = types.GenerateContentConfig(
-            system_instruction=system_instruction if system_instruction is not None else settings.JARVIS_SYSTEM_PROMPT,
+            system_instruction=system_instruction if system_instruction is not None else identity_manager.get_system_prompt(offline=False),
             temperature=temperature,
             max_output_tokens=max_tokens,
         )
@@ -272,8 +276,10 @@ class LLMFailoverService:
         if not groq_service.is_available or not groq_service.client:
             raise RuntimeError("Groq service unavailable")
 
+        from ..phase16.identity import identity_manager
+
         messages: List[Dict[str, str]] = []
-        sys_msg = system_instruction if system_instruction is not None else settings.JARVIS_SYSTEM_PROMPT
+        sys_msg = system_instruction if system_instruction is not None else identity_manager.get_system_prompt(offline=False)
         if sys_msg:
             messages.append({"role": "system", "content": sys_msg})
         if history:
@@ -455,20 +461,52 @@ class LLMFailoverService:
             except Exception as e2:
                 self.groq_breaker.record_failure(e2)
                 _rec_sync_trace("none", "failed", f"{gemini_err} | {e2}", 0.0, {}, retries=1)
-                return {
-                    "success": False,
-                    "provider": "none",
-                    "text": "",
-                    "failed_over": True,
-                    "error": f"Gemini: {gemini_err} | Groq: {e2}",
-                }
+
+        # Phase 18: Optional free-only NVIDIA Nemotron -> OpenRouter :free sync failover
+        p18_errs = [str(gemini_err or "")]
+        try:
+            from ..phase18.free_providers import nvidia_provider, openrouter_provider
+
+            if nvidia_provider.is_available and self.nvidia_breaker.allow_request():
+                tn = time.time()
+                try:
+                    txt = self._clean_code_if_requested(
+                        nvidia_provider.generate_sync(prompt, history=history, system_instruction=system_instruction, max_tokens=max_tokens, temperature=temperature),
+                        strip_fences=strip_fences,
+                    )
+                    lat = time.time() - tn
+                    self.nvidia_breaker.record_success(lat)
+                    self._update_session_state(session_id, "nvidia", failed_over=True, reason=gemini_err)
+                    _rec_sync_trace("nvidia_failover", "completed", txt, lat, nvidia_provider.last_usage, retries=2)
+                    return {"success": True, "provider": "nvidia", "text": txt, "latency_sec": lat, "failed_over": True, "free_verified": True}
+                except Exception as en:
+                    self.nvidia_breaker.record_failure(en)
+                    p18_errs.append(f"nvidia:{en}")
+
+            if openrouter_provider.is_available and self.openrouter_breaker.allow_request():
+                to = time.time()
+                try:
+                    txt = self._clean_code_if_requested(
+                        openrouter_provider.generate_sync(prompt, history=history, system_instruction=system_instruction, max_tokens=max_tokens, temperature=temperature),
+                        strip_fences=strip_fences,
+                    )
+                    lat = time.time() - to
+                    self.openrouter_breaker.record_success(lat)
+                    self._update_session_state(session_id, "openrouter", failed_over=True, reason=gemini_err)
+                    _rec_sync_trace("openrouter_failover", "completed", txt, lat, openrouter_provider.last_usage, retries=3)
+                    return {"success": True, "provider": "openrouter", "text": txt, "latency_sec": lat, "failed_over": True, "free_verified": True}
+                except Exception as eo:
+                    self.openrouter_breaker.record_failure(eo)
+                    p18_errs.append(f"openrouter:{eo}")
+        except Exception:
+            pass
 
         return {
             "success": False,
             "provider": "none",
             "text": "",
             "failed_over": True,
-            "error": f"Both circuit breakers open/unavailable ({gemini_err})",
+            "error": f"All cloud circuit breakers open/unavailable ({' | '.join(x for x in p18_errs if x)})",
         }
 
     async def generate_async(
@@ -551,6 +589,25 @@ class LLMFailoverService:
                 _rec_async_trace("groq", "failed", str(e), 0.0, {})
                 return {"success": False, "provider": "none", "response": "", "error": str(e), "failed_over": False}
 
+        # Phase 18: Direct preference for NVIDIA Nemotron or OpenRouter free-only providers
+        if pref in ("nvidia", "openrouter"):
+            from ..phase18.free_providers import nvidia_provider, openrouter_provider
+
+            prov_obj = nvidia_provider if pref == "nvidia" else openrouter_provider
+            br_obj = self.nvidia_breaker if pref == "nvidia" else self.openrouter_breaker
+            if prov_obj.is_available and br_obj.allow_request():
+                t0 = time.time()
+                try:
+                    txt = await prov_obj.generate_response(prompt, history, timeout_sec=24.0)
+                    lat = time.time() - t0
+                    br_obj.record_success(lat)
+                    self._update_session_state(session_id, pref, failed_over=False)
+                    _rec_async_trace(pref, "completed", txt, lat, prov_obj.last_usage)
+                    return {"success": True, "provider": pref, "response": txt, "latency_sec": lat, "failed_over": False, "free_verified": True}
+                except Exception as ep:
+                    br_obj.record_failure(ep)
+                    _rec_async_trace(pref, "failed", str(ep), 0.0, {})
+
         gemini_err: Optional[str] = None
         if self.gemini_breaker.allow_request() and gemini_service.is_available:
             t0 = time.time()
@@ -576,8 +633,8 @@ class LLMFailoverService:
         else:
             gemini_err = self.gemini_breaker.get_status().get("last_trip_reason") or "Gemini circuit OPEN or in cooldown"
 
-        # State-preserving failover to secondary (Groq)
-        if groq_service.is_available:
+        # State-preserving failover to secondary (Groq) — honor circuit breaker to prevent repeated 429s!
+        if groq_service.is_available and self.groq_breaker.allow_request():
             t1 = time.time()
             try:
                 txt = await asyncio.wait_for(
@@ -599,6 +656,37 @@ class LLMFailoverService:
             except Exception as e2:
                 self.groq_breaker.record_failure(e2)
                 _rec_async_trace("none", "failed", f"{gemini_err} | {e2}", 0.0, {}, retries=1)
+
+        # Phase 18: Optional free-only NVIDIA Nemotron & OpenRouter :free failover before local LLM
+        try:
+            from ..phase18.free_providers import nvidia_provider, openrouter_provider
+
+            for p_name, p_obj, p_br, r_idx in (
+                ("nvidia", nvidia_provider, self.nvidia_breaker, 2),
+                ("openrouter", openrouter_provider, self.openrouter_breaker, 3),
+            ):
+                if p_obj.is_available and p_br.allow_request():
+                    tp = time.time()
+                    try:
+                        txt = await p_obj.generate_response(prompt, history, timeout_sec=24.0)
+                        lat = time.time() - tp
+                        p_br.record_success(lat)
+                        self._update_session_state(session_id, p_name, failed_over=True, reason=gemini_err)
+                        _rec_async_trace(f"{p_name}_failover", "completed", txt, lat, p_obj.last_usage, retries=r_idx)
+                        return {
+                            "success": True,
+                            "provider": p_name,
+                            "response": txt,
+                            "latency_sec": lat,
+                            "failed_over": True,
+                            "free_verified": True,
+                            "failover_reason": gemini_err,
+                        }
+                    except Exception as ep:
+                        p_br.record_failure(ep)
+                        logger.warning("[FAILOVER] Free provider %s failed: %s", p_name, ep)
+        except Exception:
+            pass
 
         # Phase 10/11 Step 3 Fallback: Local GGUF LLM -> Optional Ollama -> Offline Local RAG
         try:
@@ -715,107 +803,146 @@ class LLMFailoverService:
 
         emitted_chunks: List[str] = []
         gemini_err: Optional[str] = None
+        groq_err: Optional[str] = None
 
-        if pref != "groq" and self.gemini_breaker.allow_request() and gemini_service.is_available:
-            t0 = time.time()
-            try:
-                async for delta in gemini_service.generate_response_stream(prompt, history):
-                    if time.time() - t0 > self.primary_timeout_sec and not emitted_chunks:
-                        raise TimeoutError(f"Primary stream stalled past {self.primary_timeout_sec}s")
-                    emitted_chunks.append(delta)
-                    yield delta
-                dt_ms = (time.time() - t0) * 1000.0
-                self.gemini_breaker.record_success(dt_ms / 1000.0)
-                self._update_session_state(session_id, "gemini", failed_over=False)
+        # Order streaming cloud providers according to model_router preference + live breakers
+        if pref == "groq":
+            provider_order = ["groq", "gemini", "nvidia", "openrouter"]
+        elif pref == "nvidia":
+            provider_order = ["nvidia", "groq", "gemini", "openrouter"]
+        elif pref == "openrouter":
+            provider_order = ["openrouter", "groq", "nvidia", "gemini"]
+        else:
+            provider_order = ["gemini", "groq", "nvidia", "openrouter"]
+
+        for p_idx, prov_name in enumerate(provider_order):
+            continuation_history = list(history or [])
+            continuation_prompt = prompt
+            if emitted_chunks:
+                partial = "".join(emitted_chunks).strip()
+                continuation_history.append({"role": "user", "content": prompt})
+                continuation_history.append({"role": "assistant", "content": partial})
+                continuation_prompt = "Continue seamlessly from the exact point where your previous sentence ended, without repeating it."
+
+            if prov_name == "gemini" and self.gemini_breaker.allow_request() and gemini_service.is_available:
+                t0 = time.time()
+                before_cnt = len(emitted_chunks)
                 try:
-                    from ..phase8.trace_store import trace_store
-                    u = getattr(gemini_service, "last_usage", {})
-                    trace_store.record_quick_trace(
-                        source=session_id or "stream_chat",
-                        query=prompt,
-                        response_preview="".join(emitted_chunks),
-                        model=str(u.get("model") or "gemini"),
-                        provider="gemini",
-                        latency_ms=dt_ms,
-                        prompt_tokens=int(u.get("prompt_tokens") or 0),
-                        completion_tokens=int(u.get("completion_tokens") or 0),
-                        total_tokens=int(u.get("total_tokens") or 0),
-                    )
-                except Exception:
-                    pass
-                return
-            except Exception as e:
-                gemini_err = str(e)
-                self.gemini_breaker.record_failure(e)
-                logger.warning(
-                    f"[FAILOVER] Stream interrupted after {len(emitted_chunks)} chunks ({e}); switching to Groq mid-session."
-                )
+                    async for delta in gemini_service.generate_response_stream(continuation_prompt, continuation_history):
+                        if time.time() - t0 > self.primary_timeout_sec and len(emitted_chunks) == before_cnt:
+                            raise TimeoutError(f"Gemini stream stalled past {self.primary_timeout_sec}s")
+                        emitted_chunks.append(delta)
+                        yield delta
+                    dt_ms = (time.time() - t0) * 1000.0
+                    self.gemini_breaker.record_success(dt_ms / 1000.0)
+                    self._update_session_state(session_id, "gemini", failed_over=(p_idx > 0 or bool(groq_err)))
+                    return
+                except Exception as e:
+                    gemini_err = str(e)
+                    self.gemini_breaker.record_failure(e)
+                    logger.warning(f"[FAILOVER] Gemini stream failed ({e}); advancing to next free provider.")
+                    continue
 
-        # Transition cleanly to Groq (continuing seamlessly if partial chunks were already streamed)
-        continuation_history = list(history or [])
-        continuation_prompt = prompt
-        if emitted_chunks:
-            partial = "".join(emitted_chunks).strip()
-            continuation_history.append({"role": "user", "content": prompt})
-            continuation_history.append({"role": "assistant", "content": partial})
-            continuation_prompt = "Continue seamlessly from the exact point where your previous sentence ended, without repeating it."
+            if prov_name == "groq" and self.groq_breaker.allow_request() and groq_service.is_available:
+                t1 = time.time()
+                before_cnt = len(emitted_chunks)
+                try:
+                    groq_pref_model: Optional[str] = None
+                    try:
+                        from ..phase10.router import model_router
+                        ord_m = model_router.get_ordered_models_for_task(continuation_prompt, "groq")
+                        if ord_m:
+                            groq_pref_model = ord_m[0]
+                    except Exception:
+                        pass
+                    async for delta in groq_service.generate_response_stream(
+                        continuation_prompt,
+                        continuation_history,
+                        preferred_model=groq_pref_model,
+                    ):
+                        emitted_chunks.append(delta)
+                        yield delta
+                    if len(emitted_chunks) > before_cnt:
+                        dt_ms = (time.time() - t1) * 1000.0
+                        self.groq_breaker.record_success(dt_ms / 1000.0)
+                        self._update_session_state(session_id, "groq", failed_over=(p_idx > 0 or bool(gemini_err)), reason=gemini_err)
+                        try:
+                            from ..phase8.trace_store import trace_store
+                            u = getattr(groq_service, "last_usage", {})
+                            trace_store.record_quick_trace(
+                                source=session_id or "stream_chat",
+                                query=prompt,
+                                response_preview="".join(emitted_chunks),
+                                model=str(u.get("model") or "groq"),
+                                provider="groq" if p_idx == 0 else "groq_failover",
+                                latency_ms=dt_ms,
+                                prompt_tokens=int(u.get("prompt_tokens") or 0),
+                                completion_tokens=int(u.get("completion_tokens") or 0),
+                                total_tokens=int(u.get("total_tokens") or 0),
+                                retries=p_idx,
+                            )
+                        except Exception:
+                            pass
+                        return
+                except Exception as e2:
+                    groq_err = str(e2)
+                    self.groq_breaker.record_failure(e2)
+                    logger.warning(f"[FAILOVER] Groq stream failed ({e2}); advancing to next free provider.")
+                    continue
 
-        t1 = time.time()
-        groq_chunks: List[str] = []
-        try:
-            async for delta in groq_service.generate_response_stream(continuation_prompt, continuation_history):
-                groq_chunks.append(delta)
-                yield delta
-            dt_ms = (time.time() - t1) * 1000.0
-            self.groq_breaker.record_success(dt_ms / 1000.0)
-            self._update_session_state(session_id, "groq", failed_over=True, reason=gemini_err)
+            if prov_name in ("nvidia", "openrouter"):
+                try:
+                    from ..phase18.free_providers import nvidia_provider, openrouter_provider
+
+                    p_obj = nvidia_provider if prov_name == "nvidia" else openrouter_provider
+                    p_br = self.nvidia_breaker if prov_name == "nvidia" else self.openrouter_breaker
+                    if p_obj.is_available and p_br.allow_request():
+                        tp = time.time()
+                        txt = await p_obj.generate_response(continuation_prompt, continuation_history, timeout_sec=24.0)
+                        if txt:
+                            dt_ms = (time.time() - tp) * 1000.0
+                            p_br.record_success(dt_ms / 1000.0)
+                            self._update_session_state(session_id, prov_name, failed_over=(p_idx > 0), reason=gemini_err or groq_err)
+                            for i, w in enumerate(txt.split(" ")):
+                                delta = (" " if i > 0 else "") + w
+                                emitted_chunks.append(delta)
+                                yield delta
+                            return
+                except Exception as ep:
+                    p_br.record_failure(ep)
+                    logger.warning(f"[FAILOVER] Free provider {prov_name} failed: {ep}")
+                    continue
+
+        # Phase 11/10 offline fallback streaming when all cloud APIs fail
+        if not emitted_chunks:
             try:
-                from ..phase8.trace_store import trace_store
-                u = getattr(groq_service, "last_usage", {})
-                trace_store.record_quick_trace(
-                    source=session_id or "stream_chat",
-                    query=prompt,
-                    response_preview="".join(emitted_chunks) + "".join(groq_chunks),
-                    model=str(u.get("model") or "groq"),
-                    provider="groq_failover" if gemini_err else "groq",
-                    latency_ms=dt_ms,
-                    prompt_tokens=int(u.get("prompt_tokens") or 0),
-                    completion_tokens=int(u.get("completion_tokens") or 0),
-                    total_tokens=int(u.get("total_tokens") or 0),
-                    retries=1 if gemini_err else 0,
-                )
+                from ..phase11.local_llm import local_llm_engine
+
+                if local_llm_engine.is_model_available():
+                    loc = await asyncio.to_thread(local_llm_engine.generate_chat, prompt, history=history, max_tokens=320)
+                    if loc.get("text"):
+                        yield loc["text"]
+                        return
             except Exception:
                 pass
-        except Exception as e2:
-            self.groq_breaker.record_failure(e2)
-            # Phase 11/10 offline fallback streaming when all cloud APIs fail
-            if not emitted_chunks:
-                try:
-                    from ..phase11.local_llm import local_llm_engine
+            try:
+                from ..phase10.offline import offline_intelligence
 
-                    if local_llm_engine.is_model_available():
-                        loc = await asyncio.to_thread(local_llm_engine.generate_chat, prompt, history=history, max_tokens=320)
-                        if loc.get("text"):
-                            yield loc["text"]
-                            return
-                except Exception:
-                    pass
-                try:
-                    from ..phase10.offline import offline_intelligence
-
-                    off = await asyncio.to_thread(offline_intelligence.generate_offline_response, prompt)
-                    off_txt = (off.get("text") or "").strip()
-                    if off_txt:
-                        yield off_txt
-                        return
-                except Exception:
-                    pass
-            raise RuntimeError(f"Failover streaming failed (Gemini: {gemini_err} | Groq: {e2})")
+                off = await asyncio.to_thread(offline_intelligence.generate_offline_response, prompt)
+                off_txt = (off.get("text") or "").strip()
+                if off_txt:
+                    yield off_txt
+                    return
+            except Exception:
+                pass
+        raise RuntimeError(f"Failover streaming failed (Gemini: {gemini_err} | Groq: {groq_err})")
 
     def get_status(self) -> Dict[str, Any]:
         return {
             "gemini": self.gemini_breaker.get_status(),
             "groq": self.groq_breaker.get_status(),
+            "nvidia": self.nvidia_breaker.get_status(),
+            "openrouter": self.openrouter_breaker.get_status(),
             "active_sessions": len(self._session_state),
         }
 

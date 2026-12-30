@@ -18,6 +18,9 @@ import { BladeSweep, Blades } from './Blades'
 import { Effects } from './Effects'
 import { Pointer } from './Pointer'
 import { GestureGuide } from './GestureGuide'
+import { ConversationPanel } from './ConversationPanel'
+import { AdvancedSettingsPanel } from './AdvancedSettingsPanel'
+import { phase21Service, type ConnectivityMode } from '../services/phase21Service'
 
 const statusText: Record<Phase, string> = {
   offline: 'OFFLINE',
@@ -119,7 +122,7 @@ function DecodeText({ text }: { text: string }) {
 /* --------------------------------------------------------------------- hud */
 
 export interface HudProps {
-  onSendMessage?: (text: string) => void
+  onSendMessage?: (text: string, source?: 'voice' | 'text') => void
   onInterrupt?: () => void
   onApprovalDecision?: (id: string, decision: 'approve' | 'deny', always?: boolean) => void
   onToggleEmergencyStop?: () => void
@@ -127,6 +130,13 @@ export interface HudProps {
   onDisconnectMcp?: (name: string) => void
   onToggleSkill?: (name: string, enabled: boolean) => void
   onRunSkill?: (name: string) => void
+  onCycleExecutionMode?: () => void
+  onSetExecutionMode?: (mode: 'autonomous' | 'guide' | 'preview') => void
+  onToggleIdentity?: () => void
+  onToggleOrb?: () => void
+  onToggleMic?: () => void
+  onAttachPdf?: (file: File) => void
+  onRemoveAttachedDoc?: (docId: string) => void
 }
 
 export function Hud({
@@ -138,6 +148,12 @@ export function Hud({
   onDisconnectMcp,
   onToggleSkill,
   onRunSkill,
+  onSetExecutionMode,
+  onToggleIdentity,
+  onToggleOrb,
+  onToggleMic,
+  onAttachPdf,
+  onRemoveAttachedDoc,
 }: HudProps) {
   const phase = useStore((s) => s.phase)
   const caption = useStore((s) => s.caption)
@@ -168,8 +184,23 @@ export function Hud({
   const setPhase10 = useStore((s) => s.setPhase10)
   const phase11 = useStore((s) => s.phase11)
   const setPhase11 = useStore((s) => s.setPhase11)
+  const executionMode = useStore((s) => s.executionMode)
+  const identity = useStore((s) => s.identity)
+  const internetOnline = useStore((s) => s.internetOnline)
+  const connectivityMode = useStore((s) => s.connectivityMode)
+  const setConnectivityMode = useStore((s) => s.setConnectivityMode)
+  const chatOpen = useStore((s) => s.chatOpen)
+  const setChatOpen = useStore((s) => s.setChatOpen)
+  const orbRunning = useStore((s) => s.orbRunning)
+  const attachedDocs = useStore((s) => s.attachedDocs)
+  const micStreaming = useStore((s) => s.micStreaming)
+  const partialTranscript = useStore((s) => s.partialTranscript)
+  const speculativeBadge = useStore((s) => s.speculativeBadge)
+  const btAudioWarning = useStore((s) => s.btAudioWarning)
 
   const [inputText, setInputText] = useState('')
+  const pdfInputRef = useRef<HTMLInputElement>(null)
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [showPhase7, setShowPhase7] = useState(false)
   const [showPhase8, setShowPhase8] = useState(false)
   const [showPhase9, setShowPhase9] = useState(false)
@@ -249,7 +280,8 @@ export function Hud({
     void refreshPhase8Drawer()
   }, [showPhase8])
 
-  const colour = accentFor(phase, ui)
+  const colour = accentFor(phase, ui, identity)
+  const isUltron = identity === 'ultron'
 
   const handleSelectProfile = (profile: ChromeProfileOption) => {
     setPendingProfiles(null)
@@ -264,6 +296,7 @@ export function Hud({
   const displayStatus = (): string => {
     if (phase === 'offline') return 'OFFLINE'
     if (!backendOnline) return 'DISCONNECTED — RECONNECTING'
+    if (phase === 'dormant') return isUltron ? 'STANDBY — HEY ULTRON' : 'STANDBY — HEY JARVIS'
     return statusText[phase] || 'ONLINE'
   }
 
@@ -278,7 +311,16 @@ export function Hud({
     const trimmed = inputText.trim()
     if (!trimmed || phase === 'offline' || phase === 'boot') return
     setInputText('')
-    onSendMessage?.(trimmed)
+    onSendMessage?.(trimmed, 'text')
+  }
+
+  const handleSetMode = async (mode: ConnectivityMode) => {
+    setConnectivityMode(mode)
+    const res = await phase21Service.setConnectivityMode(mode)
+    if (res?.connectivity) {
+      setConnectivityMode(res.connectivity.override)
+      useStore.getState().setInternetOnline(res.connectivity.internet_online)
+    }
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -302,8 +344,10 @@ export function Hud({
       <header className="hud-top">
         {ui.chrome.brand && (
           <div className="brand">
-            <span className="brand-mark">J.A.R.V.I.S.</span>
-            <span className="brand-sub">Just A Rather Very Intelligent System</span>
+            <span className="brand-mark">{isUltron ? 'U.L.T.R.O.N.' : 'J.A.R.V.I.S.'}</span>
+            <span className="brand-sub">
+              {isUltron ? 'Unified Tactical Reasoning Node' : 'Just A Rather Very Intelligent System'}
+            </span>
           </div>
         )}
 
@@ -312,74 +356,138 @@ export function Hud({
           <span className="status-text">
             {emergencyStopped ? 'EMERGENCY STOP ACTIVE' : displayStatus()}
           </span>
+          {phase !== 'offline' && phase !== 'boot' && (
+            <>
+              <div className="mode-seg" role="group" aria-label="Intelligence Mode">
+                {(
+                  [
+                    ['auto', 'AUTO', 'Automatic smart local/cloud routing with internet recovery'],
+                    ['online', 'ON', 'Prefer free cloud providers with local fallback'],
+                    ['offline', 'OFF', 'Strict local Qwen offline mode (zero cloud calls; JARVIS orb turns red)'],
+                  ] as [ConnectivityMode, string, string][]
+                ).map(([m, label, tip]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`mode-seg-btn ${connectivityMode === m ? (m === 'offline' ? 'mode-seg-off' : 'mode-seg-on') : ''}`}
+                    onClick={() => void handleSetMode(m)}
+                    title={tip}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {onToggleIdentity && (
+                <button
+                  type="button"
+                  className={`mcp-pill identity-pill ${isUltron ? 'identity-ultron' : 'identity-jarvis'}`}
+                  onClick={onToggleIdentity}
+                  title={`Switch identity (currently ${identity.toUpperCase()} — click or say 'switch to ${isUltron ? 'JARVIS' : 'ULTRON'}')`}
+                >
+                  {isUltron ? 'ULTRON' : 'JARVIS'}
+                </button>
+              )}
+              {onToggleOrb && (
+                <button
+                  type="button"
+                  className={`mcp-pill ${orbRunning ? 'mcp-pill-open' : ''}`}
+                  onClick={onToggleOrb}
+                  title="Toggle Floating Windows Desktop Orb (always-on-top, zero focus steal, no duplicate mic)"
+                >
+                  ORB
+                </button>
+              )}
+              <button
+                type="button"
+                className={`mcp-pill ${chatOpen ? 'mcp-pill-open' : ''}`}
+                onClick={() => setChatOpen(!chatOpen)}
+                title="Show or hide the scrollable right-side Conversation Panel"
+              >
+                CHAT
+              </button>
+              <button
+                type="button"
+                className={`mcp-pill ${showAdvanced ? 'mcp-pill-open' : ''}`}
+                onClick={() => {
+                  setShowPhase7(false)
+                  setShowPhase8(false)
+                  setShowPhase9(false)
+                  setShowPhase10(false)
+                  setShowAdvanced((v) => !v)
+                }}
+                title="Open Advanced Settings (Audio/Bluetooth, Performance, Providers, MCP, Memory, Jobs, Routing & Logs)"
+              >
+                SETTINGS
+              </button>
+              {micStreaming && (
+                <span className="mcp-pill mic-live-pill" title="Microphone is actively streaming 16kHz PCM audio">
+                  MIC LIVE
+                </span>
+              )}
+              {btAudioWarning && (
+                <span className="mcp-pill bt-warn-pill" title={btAudioWarning}>
+                  BT:A2DP-SAFE
+                </span>
+              )}
+            </>
+          )}
           {phase !== 'offline' && phase !== 'boot' && onToggleEmergencyStop && (
             <button
               type="button"
               className={`estop-pill ${emergencyStopped ? 'estop-active' : ''}`}
               onClick={onToggleEmergencyStop}
-              title={emergencyStopped ? 'Reset Emergency Stop' : 'Engage Emergency Stop'}
+              title={emergencyStopped ? 'Reset Emergency Stop' : 'Engage Emergency Stop (halts all tools immediately)'}
             >
               {emergencyStopped ? 'RESET E-STOP' : 'E-STOP'}
             </button>
           )}
-          {phase !== 'offline' && phase !== 'boot' && (
-            <>
-              <button
-                type="button"
-                className={`mcp-pill ${showPhase7 ? 'mcp-pill-open' : ''}`}
-                onClick={() => {
-                  setShowPhase8(false)
-                  setShowPhase9(false)
-                  setShowPhase10(false)
-                  setShowPhase7((v) => !v)
-                }}
-                title="Toggle Connected MCP Servers, Dynamic Tools & Skills"
-              >
-                MCP:{phase7.mcp_tools.length} · SKILLS:{phase7.skills.length}
-              </button>
-              <button
-                type="button"
-                className={`mcp-pill ${showPhase8 ? 'mcp-pill-open' : ''}`}
-                onClick={() => {
-                  setShowPhase7(false)
-                  setShowPhase9(false)
-                  setShowPhase10(false)
-                  setShowPhase8((v) => !v)
-                }}
-                title="Toggle Phase 8 Memory, Hybrid RAG & Live Token Telemetry"
-              >
-                MEM:{phase8Stats?.memoryCount ?? 0} · TOK:{(phase8Stats?.totalTokens ?? 0).toLocaleString()}
-              </button>
-              <button
-                type="button"
-                className={`mcp-pill ${showPhase9 ? 'mcp-pill-open' : ''}`}
-                onClick={() => {
-                  setShowPhase7(false)
-                  setShowPhase8(false)
-                  setShowPhase10(false)
-                  setShowPhase9((v) => !v)
-                }}
-                title="Toggle Persistent Agents, Scheduled Tasks, Deep Research & Proactive Alerts"
-              >
-                JOBS:{phase9?.scheduler?.jobs?.filter((j) => j.status === 'active').length ?? 0} · ALERTS:{phase9?.notifications?.length ?? 0}
-              </button>
-              <button
-                type="button"
-                className={`mcp-pill ${showPhase10 ? 'mcp-pill-open' : ''}`}
-                onClick={() => {
-                  setShowPhase7(false)
-                  setShowPhase8(false)
-                  setShowPhase9(false)
-                  setShowPhase10((v) => !v)
-                }}
-                title="Toggle Smart Model Routing, Offline AI Engine, Browser/Computer Control & Startup"
-              >
-                {phase11?.local_llm?.effectively_offline ? 'OFFLINE' : 'ROUTE'}:{phase10?.offline?.hardware?.ram_available_gb ?? '?'}GB
-              </button>
-            </>
-          )}
         </div>
       </header>
+
+      {/* Phase 21: Collapsible Advanced Settings & Diagnostics Panel */}
+      <AnimatePresence>
+        {showAdvanced && phase !== 'offline' && (
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            transition={{ duration: 0.16 }}
+          >
+            <AdvancedSettingsPanel
+              onClose={() => setShowAdvanced(false)}
+              onOpenMcp={() => {
+                setShowAdvanced(false)
+                setShowPhase7(true)
+              }}
+              onOpenMemory={() => {
+                setShowAdvanced(false)
+                setShowPhase8(true)
+              }}
+              onOpenJobs={() => {
+                setShowAdvanced(false)
+                setShowPhase9(true)
+              }}
+              onOpenRouting={() => {
+                setShowAdvanced(false)
+                setShowPhase10(true)
+              }}
+              onSetExecutionMode={onSetExecutionMode}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Phase 21/22: Right-Side Scrollable Conversation Panel with Docked Input & Mic */}
+      {phase !== 'offline' && phase !== 'boot' && chatOpen && (
+        <ConversationPanel
+          onClose={() => setChatOpen(false)}
+          onSendMessage={onSendMessage}
+          onInterrupt={onInterrupt}
+          onAttachPdf={onAttachPdf}
+          onRemoveAttachedDoc={onRemoveAttachedDoc}
+          onToggleMic={onToggleMic}
+        />
+      )}
 
       {/* Phase 7: Collapsible MCP Servers, Dynamic Tools & Skills Drawer */}
       <AnimatePresence>
@@ -1262,14 +1370,16 @@ export function Hud({
         </aside>
       )}
 
-      {/* Right rail: live telemetry */}
-      <aside className="rail rail-right">
-        <div className="rail-title">SIGNAL</div>
-        <div className="meter">
-          <div className="meter-fill" style={{ transform: `scaleY(${level})` }} />
-        </div>
-        <div className="rail-item mono">{(level * 100).toFixed(0).padStart(3, '0')}%</div>
-      </aside>
+      {/* Right rail: live telemetry (hidden when Conversation Panel occupies right column) */}
+      {(!chatOpen || phase === 'offline' || phase === 'boot') && (
+        <aside className="rail rail-right">
+          <div className="rail-title">SIGNAL</div>
+          <div className="meter">
+            <div className="meter-fill" style={{ transform: `scaleY(${level})` }} />
+          </div>
+          <div className="rail-item mono">{(level * 100).toFixed(0).padStart(3, '0')}%</div>
+        </aside>
+      )}
 
       <AnimatePresence>
         {activeTool && ui.chrome.toolBadge && (
@@ -1289,8 +1399,8 @@ export function Hud({
         )}
       </AnimatePresence>
 
-      {/* Conversation log — last few turns */}
-      {ui.chrome.transcript && (
+      {/* Conversation log — compact fallback when right-side Conversation Panel is hidden */}
+      {ui.chrome.transcript && !chatOpen && (
         <div className="log">
           <AnimatePresence initial={false}>
             {turns.slice(-4).map((t) => (
@@ -1302,7 +1412,7 @@ export function Hud({
                 exit={{ opacity: 0 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 32 }}
               >
-                <span className="log-who">{t.role === 'user' ? 'YOU' : 'JARVIS'}</span>
+                <span className="log-who">{t.role === 'user' ? 'YOU' : isUltron ? 'ULTRON' : 'JARVIS'}</span>
                 <span className="log-text">
                   {t.role === 'jarvis' ? <DecodeText text={t.text} /> : t.text}
                 </span>
@@ -1530,20 +1640,98 @@ export function Hud({
         )}
       </AnimatePresence>
 
-      {/* Text Chat Console — Integrated Holographic Command Input */}
-      {phase !== 'offline' && phase !== 'boot' && (
-        <div className="hud-console">
+      {/* Fallback Text Console when right-side Conversation Panel is hidden */}
+      {phase !== 'offline' && phase !== 'boot' && !chatOpen && (
+        <div
+          className="hud-console"
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            const f = e.dataTransfer?.files?.[0]
+            if (f && f.name.toLowerCase().endsWith('.pdf')) onAttachPdf?.(f)
+          }}
+        >
+          {(partialTranscript || speculativeBadge) && (
+            <div className="attached-docs-row">
+              {partialTranscript && (
+                <span className="attached-doc-chip partial-chip" title="Incremental EarlyTranscriber partial">
+                  HEARING: {partialTranscript}
+                </span>
+              )}
+              {speculativeBadge && (
+                <span className="attached-doc-chip spec-chip" title="Read-only speculative planner status">
+                  {speculativeBadge}
+                </span>
+              )}
+            </div>
+          )}
+          {attachedDocs.length > 0 && (
+            <div className="attached-docs-row">
+              {attachedDocs.map((doc) => (
+                <span key={doc.doc_id} className="attached-doc-chip" title={`${doc.filename} (${doc.page_count}p)`}>
+                  PDF: {doc.filename} · {doc.page_count}p
+                  {(doc.ocr_pages ?? 0) > 0 ? ' · OCR' : ''}
+                  {(doc.redacted_categories?.length ?? 0) > 0 ? ' · REDACTED' : ''}
+                  {onRemoveAttachedDoc && (
+                    <button
+                      type="button"
+                      className="attached-doc-x"
+                      onClick={() => onRemoveAttachedDoc(doc.doc_id)}
+                      title="Remove PDF"
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
           <form className="hud-input-row" onSubmit={handleSubmit}>
             <span className="hud-prompt-glyph">&gt;</span>
             <input
               ref={inputRef}
               type="text"
               className="hud-input"
-              placeholder="ENTER DIRECTIVE OR COMMAND..."
+              placeholder="ENTER ENGLISH COMMAND OR PDF QUESTION..."
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={handleKeyDown}
             />
+            {onToggleMic && (
+              <button
+                type="button"
+                className={`hud-btn ${micStreaming ? 'hud-btn-abort' : 'hud-btn-clear'}`}
+                onClick={onToggleMic}
+                title={micStreaming ? 'Stop microphone' : 'Start voice input'}
+              >
+                {micStreaming ? 'STOP MIC' : 'MIC'}
+              </button>
+            )}
+            {onAttachPdf && (
+              <>
+                <input
+                  ref={pdfInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) onAttachPdf(f)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  className="hud-btn hud-btn-clear"
+                  onClick={() => pdfInputRef.current?.click()}
+                  title="Attach PDF Document (Text, Tables & Scanned OCR)"
+                >
+                  + PDF
+                </button>
+              </>
+            )}
             <button
               type="submit"
               className="hud-btn"
@@ -1584,7 +1772,7 @@ export function Hud({
 
       <footer className="hud-bottom">
         <span className="hint">
-          say <b>“hey jarvis”</b> · <kbd>Space</kbd> to talk · <kbd>G</kbd> hands
+          say <b>“{isUltron ? 'hey ultron' : 'hey jarvis'}”</b> · <kbd>Space</kbd> to talk · <kbd>G</kbd> hands
           {voice && (
             <>
               {' · '}
